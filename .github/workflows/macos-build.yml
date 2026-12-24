@@ -112,7 +112,7 @@ jobs:
   build:
     name: Build ${{ matrix.id }} (${{ matrix.defconfig }})
     needs: prepare-matrix
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -167,13 +167,31 @@ jobs:
           echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
           export DEVELOPER_DIR="$DEV_DIR"
 
-          brew install llvm lld mtools dtc
-          if ! command -v unifdef >/dev/null 2>&1; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          if ! command -v lzfse >/dev/null 2>&1; then
-            brew install lzfse || true
+          if [ "$(uname -m)" = "x86_64" ]; then
+            echo "Intel host: install LLVM tools from conda-forge (Homebrew has no x86_64 Tahoe bottles)"
+            TC="$RUNNER_TEMP/unixnu-tools"
+            export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
+            mkdir -p "$RUNNER_TEMP/mm"
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP/mm" bin/micromamba
+            "$RUNNER_TEMP/mm/bin/micromamba" create -y -q -p "$TC" -c conda-forge "llvm-tools=22.1.8" dtc unifdef lzfse
+            echo "$TC/bin" >> "$GITHUB_PATH"
+            export PATH="$TC/bin:$PATH"
+            sudo mkdir -p /usr/local/opt
+            sudo ln -sfn "$TC" /usr/local/opt/llvm
+            sudo ln -sfn "$TC" /usr/local/opt/lld
+            echo "Building mtools from source"
+            curl -Ls https://ftp.gnu.org/gnu/mtools/mtools-4.0.44.tar.gz -o "$RUNNER_TEMP/mtools.tar.gz"
+            tar -xzf "$RUNNER_TEMP/mtools.tar.gz" -C "$RUNNER_TEMP"
+            (cd "$RUNNER_TEMP/mtools-4.0.44" && ./configure --prefix="$TC" --disable-floppyd && make -j4 && make install)
+          else
+            brew install llvm lld mtools dtc
+            if ! command -v unifdef >/dev/null 2>&1; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+            if ! command -v lzfse >/dev/null 2>&1; then
+              brew install lzfse || true
+            fi
           fi
 
           sw_vers
@@ -181,7 +199,11 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version || true
-          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          if [ -x "$(brew --prefix llvm)/bin/clang" ]; then "$(brew --prefix llvm)/bin/clang" --version | head -n 1; fi
+          llvm-nm --version | head -n 1
+          llvm-objcopy --version | head -n 1
+          mformat --version 2>&1 | head -n 1
+          command -v unifdef
           python3 --version
           df -h "$GITHUB_WORKSPACE"
 
