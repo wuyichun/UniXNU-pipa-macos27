@@ -189,7 +189,7 @@ def main():
         with (output / f'{mode}-build.log').open('a') as log:
             code = subprocess.run(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
         print(tag, 'RELEASE reference exit', code, 'log', output / f'{mode}-build.log', flush=True)
-        return code
+        return subprocess.CompletedProcess(args, code)
 
     def clear_generated():
         for stale in list(output.rglob('all-kpi.exp')) + list(output.rglob('all-alias.exp')):
