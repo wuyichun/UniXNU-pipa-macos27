@@ -293,7 +293,7 @@ archives = [
   "build-adreno650.py",
   "build-pipa-ath11k.py",
   "build-gop-legacy-display.py",
-  "build-fileset-release-reference.py --tree .",
+  "device:scripts/build-fileset-release-reference-fixed.py --tree .",
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel.embedded_components]
