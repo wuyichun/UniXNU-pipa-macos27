@@ -193,6 +193,17 @@ jobs:
               brew install lzfse || true
             fi
           fi
+          if [ "$(uname -m)" = "x86_64" ] && ! command -v ipsw >/dev/null 2>&1; then
+            echo "Intel host: install blacktop ipsw CLI (AEA key fetch for payload build)"
+            mkdir -p "$RUNNER_TEMP/ipsw-cli"
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" -o "$RUNNER_TEMP/ipsw.tar.gz"
+            tar -xzf "$RUNNER_TEMP/ipsw.tar.gz" -C "$RUNNER_TEMP/ipsw-cli"
+            IPSW_BIN="$(find "$RUNNER_TEMP/ipsw-cli" -type f -name ipsw | head -n 1)"
+            test -n "$IPSW_BIN"
+            cp "$IPSW_BIN" "$TC/bin/ipsw"
+            chmod +x "$TC/bin/ipsw"
+            "$TC/bin/ipsw" version || true
+          fi
 
           sw_vers
           uname -m
