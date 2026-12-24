@@ -363,7 +363,7 @@ jobs:
             OS_ARGS=(--os "$OS_FLAG")
           fi
           cd "$UNIXNU_DIR"
-          ./unixnu build kernel -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/kernel-${TARGET_ID}.log"
+          ./unixnu build kernel -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" --init-data 2>&1 | tee "$RUNNER_TEMP/kernel-${TARGET_ID}.log"
           exit "${PIPESTATUS[0]}"
 
       - name: Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter (arm64e builds)
