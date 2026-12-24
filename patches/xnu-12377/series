@@ -17,3 +17,4 @@
 13-pipa-edge-prime-cpu.patch
 14-macos-addon-daemons.patch
 15-kernel-stack-32k.patch
+16-sleh-bt-pacfix-release-compat.patch
