@@ -1,0 +1,42 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -844,6 +844,29 @@
+ volatile uint64_t bt_h4_pacfix_count = 0;
+ 
+ #if __has_feature(ptrauth_calls)
++extern int proc_pid(proc_t);
++#if HAS_SET_SAVED_STATE_PC
++#define bt_pacfix_set_saved_state_pc(iss, pc) set_saved_state_pc((iss), (pc))
++#else
++static inline void
++bt_pacfix_set_saved_state_pc(arm_saved_state_t *iss, register_t pc)
++{
++	if (is_saved_state32(iss)) {
++		saved_state32(iss)->pc = CAST_ASSERT_SAFE(uint32_t, pc);
++	} else {
++#if HAS_APPLE_PAC
++		MANIPULATE_SIGNED_THREAD_STATE(iss,
++		    "mov	x1, %[pc]		\n"
++		    "str	x1, [x0, %[SS64_PC]]	\n",
++		    [pc] "r"(pc)
++		    );
++#else
++		saved_state64(iss)->pc = (unsigned long)pc;
++#endif /* HAS_APPLE_PAC */
++	}
++}
++#endif /* HAS_SET_SAVED_STATE_PC */
++
+ static bool
+ bt_is_bluetoothd(const char *name)
+ {
+@@ -900,7 +923,7 @@
+ 	}
+ 
+ 	uint64_t count = os_atomic_inc(&bt_h4_pacfix_count, relaxed);
+-	set_saved_state_pc(state, lr);
++	bt_pacfix_set_saved_state_pc(state, lr);
+ 	printf("[bt-h4-pacfix] guarded bluetoothd[%d] H4 NULL pre-stop PAC fault at pc=0x%llx -> ret lr=0x%llx (count=%llu)\n",
+ 	    proc_pid(p), (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)count);
+ 	return true;
