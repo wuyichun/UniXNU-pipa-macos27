@@ -418,6 +418,7 @@ target = "macos27"
 build = "26C5035r"
 gpu_addon = true
 data_seed_tool = "scripts/make-macos-data-seed.py"
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 skip_setup = false
 # Sized for an 80 GiB `unixnu` multiboot partition (preserving HyperOS on 256 GB UFS)
 # or full 106.59 GiB `userdata`: OS (~10.9 GiB) + SystemOS (~2.4 GiB) + App (~0.05 GiB)
