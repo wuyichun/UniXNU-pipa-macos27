@@ -392,9 +392,9 @@ void PipaBacklight::publishTelemetry(void) {
         auto addRange = [](OSDictionary *dst, const char *key, uint32_t minVal, uint32_t maxVal, uint32_t curVal) {
             OSDictionary *entry = OSDictionary::withCapacity(3);
             if (!entry) return;
-            OSPtr<OSNumber> nMin = OSNumber::withNumber(static_cast<unsigned long long>(minVal), 32);
-            OSPtr<OSNumber> nMax = OSNumber::withNumber(static_cast<unsigned long long>(maxVal), 32);
-            OSPtr<OSNumber> nVal = OSNumber::withNumber(static_cast<unsigned long long>(curVal), 32);
+            OSNumber *nMin = OSNumber::withNumber(static_cast<unsigned long long>(minVal), 32);
+            OSNumber *nMax = OSNumber::withNumber(static_cast<unsigned long long>(maxVal), 32);
+            OSNumber *nVal = OSNumber::withNumber(static_cast<unsigned long long>(curVal), 32);
             if (nMin) { entry->setObject("min", nMin); nMin->release(); }
             if (nMax) { entry->setObject("max", nMax); nMax->release(); }
             if (nVal) { entry->setObject("value", nVal); nVal->release(); }
