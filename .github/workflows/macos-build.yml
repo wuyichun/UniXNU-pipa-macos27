@@ -173,7 +173,7 @@ jobs:
             export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
             mkdir -p "$RUNNER_TEMP/mm"
             curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$RUNNER_TEMP/mm" bin/micromamba
-            "$RUNNER_TEMP/mm/bin/micromamba" create -y -q -p "$TC" -c conda-forge "llvm-tools=22.1.8" dtc unifdef lzfse bison
+            "$RUNNER_TEMP/mm/bin/micromamba" create -y -q -p "$TC" -c conda-forge "llvm-tools=22.1.8" dtc unifdef lzfse bison glslang
             echo "$TC/bin" >> "$GITHUB_PATH"
             export PATH="$TC/bin:$PATH"
             sudo mkdir -p /usr/local/opt
