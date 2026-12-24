@@ -224,6 +224,15 @@ jobs:
           git -C unixnu-deps/GopFramebuffer checkout FETCH_HEAD
           grep -q NATIVE_LEGACY_MACOS unixnu-deps/GopFramebuffer/NativeLegacyDisplay.cpp
 
+      - name: Fetch Apple IONetworkingFamily-188 public headers
+        run: |
+          set -euo pipefail
+          rm -rf unixnu-deps/IONetworkingFamily-188
+          mkdir -p unixnu-deps/IONetworkingFamily-188
+          curl -fsSL https://codeload.github.com/apple-oss-distributions/IONetworkingFamily/tar.gz/refs/tags/IONetworkingFamily-188 | tar -xz -C unixnu-deps/IONetworkingFamily-188 --strip-components=1
+          test -f unixnu-deps/IONetworkingFamily-188/IONetworkController.h
+          test -f unixnu-deps/IONetworkingFamily-188/IOEthernetController.h
+
       - name: Download verified SILICIUM_UEFI.fd and pipa.dtb from private release
         id: uefi_assets
         env:
@@ -326,6 +335,7 @@ jobs:
           UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
           UNIXNU_GOP_FRAMEBUFFER: ${{ github.workspace }}/unixnu-deps/GopFramebuffer
           PIPA_MACOS_KERNELCACHE: ${{ github.workspace }}/out/ipsw/26C5035r/kernelcache.decompressed
+          PIPA_IONETWORKING_FAMILY: ${{ github.workspace }}/unixnu-deps/IONetworkingFamily-188
         run: |
           set -euo pipefail
           UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
