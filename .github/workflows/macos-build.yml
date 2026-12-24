@@ -48,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-build-${{ github.ref }}-${{ inputs.os_profile }}
+  group: macos-build-${{ github.ref }}-${{ inputs.os_profile }}-${{ github.run_id }}
   cancel-in-progress: false
 
 env:
