@@ -327,6 +327,12 @@ jobs:
                   print(r.stdout.strip() or r.stderr.strip())
           PY
 
+      - name: Apply pipa Adreno650 snapshot patch
+        run: |
+          set -euo pipefail
+          git -C device/drivers/Adreno650 apply "$GITHUB_WORKSPACE/device/patches/adreno650-pipa-local.patch"
+          grep -q 'NativeAdrenoRestart' device/drivers/Adreno650/NativeAdrenoRing.h
+
       - name: Build XNU kernel
         id: kernel
         continue-on-error: true
