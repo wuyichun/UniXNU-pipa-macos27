@@ -1,0 +1,23 @@
+Arm64: raise compile-time KERNEL_STACK_SIZE to 32 KiB (KERNEL_STACK_MULTIPLIER=2)
+
+UniXNU builds pipa with runtime 32 KiB kernel stacks (kernel_stack_pages=2 on a
+16 KiB page kernel) while XNU's compile-time KERNEL_STACK_SIZE is 16 KiB.
+locore.s CHECK_KERNEL_STACK and sleh_invalid_stack subtract the compile-time
+size, so data aborts taken with SP in the lower half of a 32 KiB stack are
+misreported as "Invalid kernel stack pointer (probable overflow)" (every later
+16/32 KiB abort check is likewise misclassified). Raising the default
+multiplier keeps stack_init, stack_addr_mask, kernel_stack_mask, genassym,
+CHECK_KERNEL_STACK and sleh_invalid_stack in sync at 32 KiB.
+
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -379,8 +379,8 @@
+  * kernel stack size. For example, adding "-DKERNEL_STACK_MULTIPLIER=2"
+  * helps avoid kernel stack overflows when compiling with "-O0".
+  */
+ #ifndef KERNEL_STACK_MULTIPLIER
+-#define KERNEL_STACK_MULTIPLIER (1)
++#define KERNEL_STACK_MULTIPLIER (2)
+ #endif /* KERNEL_STACK_MULTIPLIER */
+ # define KERNEL_STACK_SIZE      (4*4096*KERNEL_STACK_MULTIPLIER)
+ #endif /* XNU_KERNEL_PRIVATE */
