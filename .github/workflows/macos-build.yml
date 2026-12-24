@@ -309,7 +309,7 @@ jobs:
           echo "work_dir=$WORK_DIR" >> "$GITHUB_OUTPUT"
           echo "WORK_DIR=$WORK_DIR"
 
-      - name: Provide Adreno740 headers for Turnip Darwin backend
+      - name: Provide Adreno740 headers and NativeMetal sources
         env:
           WORK_DIR: ${{ steps.prepare.outputs.work_dir }}
         run: |
@@ -326,6 +326,13 @@ jobs:
           rm -rf "$WORK_DIR/tree/drivers/Adreno740"
           cp -R unixnu-deps/Adreno740 "$WORK_DIR/tree/drivers/Adreno740"
           test -f "$WORK_DIR/tree/drivers/Adreno740/NativeAdrenoABI.h"
+          NATIVE_METAL_REV=677cdbbbf86035ee912ffb716b95d8339c5664fe
+          rm -rf unixnu-deps/NativeMetal
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/NativeMetal.git unixnu-deps/NativeMetal
+          git -C unixnu-deps/NativeMetal fetch --depth 1 origin "$NATIVE_METAL_REV"
+          git -C unixnu-deps/NativeMetal checkout --detach FETCH_HEAD
+          test -f unixnu-deps/NativeMetal/Cargo.toml
+          echo "NATIVE_METAL_DIR=$PWD/unixnu-deps/NativeMetal" >> "$GITHUB_ENV"
 
       - name: Pre-check XNU 12377 SW-PAC patch series context (arm64e diagnostics)
         if: matrix.arm64e == true
