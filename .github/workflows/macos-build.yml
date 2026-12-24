@@ -215,6 +215,15 @@ jobs:
           git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
 
+      - name: Fetch UniXNU GopFramebuffer with legacy display sources
+        run: |
+          set -euo pipefail
+          rm -rf unixnu-deps/GopFramebuffer
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/GopFramebuffer.git unixnu-deps/GopFramebuffer
+          git -C unixnu-deps/GopFramebuffer fetch --depth 1 origin 53f49cd506aa8e07adcfda22a620a2c70671e5b6
+          git -C unixnu-deps/GopFramebuffer checkout FETCH_HEAD
+          grep -q NATIVE_LEGACY_MACOS unixnu-deps/GopFramebuffer/NativeLegacyDisplay.cpp
+
       - name: Download verified SILICIUM_UEFI.fd and pipa.dtb from private release
         id: uefi_assets
         env:
@@ -315,6 +324,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_ATH12K_DIR: ${{ github.workspace }}/unixnu-deps/Ath12kWifi
+          UNIXNU_GOP_FRAMEBUFFER: ${{ github.workspace }}/unixnu-deps/GopFramebuffer
+          PIPA_MACOS_KERNELCACHE: ${{ github.workspace }}/out/ipsw/26C5035r/kernelcache.decompressed
         run: |
           set -euo pipefail
           UNIXNU_DIR="$PWD/unixnu-deps/UniXNU"
