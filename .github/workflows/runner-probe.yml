@@ -1,0 +1,27 @@
+name: Runner Probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Runner label"
+        required: true
+        default: "macos-26"
+        type: string
+
+jobs:
+  probe:
+    runs-on: ${{ inputs.label }}
+    timeout-minutes: 20
+    steps:
+      - name: Info
+        run: |
+          set -x
+          uname -a
+          sw_vers || true
+          sysctl -n machdep.cpu.brand_string hw.memsize hw.ncpu 2>/dev/null || true
+          df -h / /Users/runner 2>/dev/null || df -h
+          xcodebuild -version || true
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          brew --version | head -n 1 || true
+          echo probe-ok
