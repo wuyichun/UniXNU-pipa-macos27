@@ -163,7 +163,7 @@ volatile uint32_t gVsyncIrqCount = 0u;
 volatile uint32_t gLastFlipFrameCount = 0u;
 volatile uint32_t gFlipPendingLatch = 0u;
 volatile uint32_t gFlipIrqArmed = 0u;
-volatile uint32_t gLastFlipVsyncIrq = 0u;
+[[maybe_unused]] volatile uint32_t gLastFlipVsyncIrq = 0u;
 volatile uint64_t gLastLatchConfirmAbs = 0ULL;
 static uint32_t gCachedDpuScanout = 0u;
 static uint32_t gCachedDpuUbwc = 0u;
@@ -946,23 +946,23 @@ UbwcCompanionEntry gUbwcComp[kUbwcCompSlots] = {};
 uint64_t gUbwcCompSeq = 0u;
 volatile uint32_t gUbwcCompActive = 0u;
 volatile uint32_t gUbwcCompPairedLogged = 0u;
-volatile uint32_t gUbwcPresentLogged = 0u;
-volatile uint32_t gFlipSameFcBlocks = 0u;
-volatile uint32_t gUbwcErrCount = 0u;
-volatile uint32_t gUbwcErrLogged = 0u;
-volatile uint32_t gDiagPresentTotal = 0u;
-volatile uint32_t gDiagPresentUbwc = 0u;
-volatile uint32_t gDiagPresentLin = 0u;
+[[maybe_unused]] volatile uint32_t gUbwcPresentLogged = 0u;
+[[maybe_unused]] volatile uint32_t gFlipSameFcBlocks = 0u;
+[[maybe_unused]] volatile uint32_t gUbwcErrCount = 0u;
+[[maybe_unused]] volatile uint32_t gUbwcErrLogged = 0u;
+[[maybe_unused]] volatile uint32_t gDiagPresentTotal = 0u;
+[[maybe_unused]] volatile uint32_t gDiagPresentUbwc = 0u;
+[[maybe_unused]] volatile uint32_t gDiagPresentLin = 0u;
 volatile uint32_t gDiagCompNotes = 0u;
 volatile uint32_t gDiagCompClears = 0u;
 volatile uint32_t gDiagClearsFree = 0u;
 volatile uint32_t gDiagClearsDpuq = 0u;
 volatile uint32_t gDiagClearsByDesc = 0u;
 volatile uint32_t gDiagClearLogged = 0u;
-volatile uint32_t gDiagPollCalls = 0u;
-volatile uint32_t gDiagPollFlushBusy = 0u;
-volatile uint32_t gDiagUnderruns = 0u;
-volatile uint32_t gDiagIovaMask = 0u;
+[[maybe_unused]] volatile uint32_t gDiagPollCalls = 0u;
+[[maybe_unused]] volatile uint32_t gDiagPollFlushBusy = 0u;
+[[maybe_unused]] volatile uint32_t gDiagUnderruns = 0u;
+[[maybe_unused]] volatile uint32_t gDiagIovaMask = 0u;
 }  // namespace
 
 extern "C" void pipa_dpu_note_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor *comp_desc,
@@ -1150,17 +1150,17 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0u;
 
 namespace {
 
-constexpr uint32_t kSmmuGfsr = 0x048u;
-constexpr uint32_t kSmmuIrqCtrl = 0x060u;
-constexpr uint32_t kSmmuSmr = 0x800u;
-constexpr uint32_t kSmmuS2cr = 0xc00u;
+[[maybe_unused]] constexpr uint32_t kSmmuGfsr = 0x048u;
+[[maybe_unused]] constexpr uint32_t kSmmuIrqCtrl = 0x060u;
+[[maybe_unused]] constexpr uint32_t kSmmuSmr = 0x800u;
+[[maybe_unused]] constexpr uint32_t kSmmuS2cr = 0xc00u;
 constexpr uint32_t kSmmuTlbiAsid = 0x610u;
 constexpr uint32_t kSmmuTlbSync = 0x7f0u;
 constexpr uint32_t kSmmuTlbStatus = 0x7f4u;
-constexpr uint32_t kFirmwareCbar = 0x0001f000u;
-constexpr uint32_t kFirmwareCba2r = 1u;
-constexpr uint32_t kFirmwareSctlr = 0xe0u;
-constexpr uint32_t kSm8550BootIova = 0xb8000000u;
+[[maybe_unused]] constexpr uint32_t kFirmwareCbar = 0x0001f000u;
+[[maybe_unused]] constexpr uint32_t kFirmwareCba2r = 1u;
+[[maybe_unused]] constexpr uint32_t kFirmwareSctlr = 0xe0u;
+[[maybe_unused]] constexpr uint32_t kSm8550BootIova = 0xb8000000u;
 
 struct Dpu6Buffer {
     IOBufferMemoryDescriptor *desc = nullptr;
@@ -1202,7 +1202,7 @@ void cleanToPoc(const void *virt, uint64_t bytes) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-bool allocContiguous(Dpu6Buffer &buf, uint64_t bytes, uint64_t limit) {
+[[maybe_unused]] bool allocContiguous(Dpu6Buffer &buf, uint64_t bytes, uint64_t limit) {
     const uint64_t mask = limit - 1ULL;
     buf.desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, mask);
@@ -1229,7 +1229,7 @@ bool allocContiguous(Dpu6Buffer &buf, uint64_t bytes, uint64_t limit) {
     return true;
 }
 
-void releaseContiguous(Dpu6Buffer &buf) {
+[[maybe_unused]] void releaseContiguous(Dpu6Buffer &buf) {
     if (!buf.desc) return;
     buf.desc->complete();
     buf.desc->release();
@@ -1275,7 +1275,7 @@ int dpu6SmmuBarrier(void *) {
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
-const ArmSmmu4KIo kDpu6SmmuIo = {
+[[maybe_unused]] const ArmSmmu4KIo kDpu6SmmuIo = {
     nullptr, DPU6_SMMU_SIZE, dpu6SmmuRead32, dpu6SmmuRead64, dpu6SmmuWrite32, dpu6SmmuWrite64, dpu6SmmuBarrier
 };
 #endif
