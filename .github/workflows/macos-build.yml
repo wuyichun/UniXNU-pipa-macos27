@@ -205,6 +205,11 @@ jobs:
             "$TC/bin/ipsw" version || true
           fi
 
+          if command -v rustup >/dev/null 2>&1; then
+            echo "Installing rust-src for the active Rust toolchain (NativeMetal -Z build-std)"
+            rustup component add rust-src
+            rustup component list --installed | grep -E '^rust-src' || true
+          fi
           sw_vers
           uname -m
           xcodebuild -version
