@@ -231,6 +231,16 @@ jobs:
           git clone --depth 1 https://github.com/UniXNU/Ath12kWifi.git unixnu-deps/Ath12kWifi
           git clone --depth 1 https://github.com/xVanTuring/uefi-pipa.git unixnu-deps/uefi-pipa
 
+      - name: Update XnuPrelink for __NATIVE_RODATA fileset split
+        run: |
+          set -euo pipefail
+          KIT=unixnu-deps/UniXNU/kits/XnuPrelink
+          git -C "$KIT" fetch --depth 1 origin 0ac4483f0ae82dda136c6fb831e43ddeb7924c30
+          git -C "$KIT" checkout --detach FETCH_HEAD
+          git -C "$KIT" rev-parse HEAD
+          grep -q NATIVE_RODATA "$KIT/fileset_segmented.py"
+          grep -q NATIVE_RODATA "$KIT/fileset_layout.py"
+
       - name: Fetch UniXNU GopFramebuffer with legacy display sources
         run: |
           set -euo pipefail
