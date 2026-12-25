@@ -1570,6 +1570,21 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             'F void native_gpu_trace_record(uint32_t a, uint32_t b, uint64_t c, uint64_t d) { (void)a; (void)b; (void)c; (void)d; }\n'
             'F int native_legacy_vsync_kick(void) { return 0; }\n'
             'F unsigned native_legacy_vsync_state(uint64_t *a, uint64_t *b, unsigned *c) { (void)a; (void)b; (void)c; return 0; }\n'
+            # pipa: GopFramebuffer 06b3fbf declares optional weak_import hooks for features
+            # other boards implement (UBWC companion query, planar IOSurface bindings,
+            # backlight forwarding). Mach-O static kernel links need every weak_import
+            # resolved; these defaults report the features unavailable.
+            'W _Bool native_dpu_query_ubwc_surface(uint64_t a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e) { (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_offset(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_stride(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_width(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_height(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_element(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W uint64_t native_legacy_surface_plane_size(void *a, uint32_t b) { (void)a; (void)b; return 0; }\n'
+            'W void *native_legacy_surface_copy_value(void *a, const char *b, uint32_t *c) { (void)a; (void)b; (void)c; return 0; }\n'
+            'W int qcom_dsi_backlight_set_level(int32_t a) { (void)a; return -536870201; }\n'
+            'W int qcom_dsi_backlight_set_nits(int32_t a) { (void)a; return -536870201; }\n'
+            'W int sheng_backlight_set_level(int32_t a) { (void)a; return -536870201; }\n'
         )
         if not _use_macos27_hid:
             weak_lines.append('F void native_hid_input_probe(void) {}\n')
