@@ -1,0 +1,145 @@
+--- a/kc_image.py
++++ b/kc_image.py
+@@ -129,15 +129,59 @@
+             starts.append(address)
+         return starts
+ 
++    def chained_imports(self):
++        """Chained import records: [(name, lib_ordinal, weak, addend)]."""
++        found = self.command(LC_DYLD_CHAINED_FIXUPS)
++        if not found:
++            return []
++        dataoff, _ = struct.unpack_from('<II', self.data, found[0] + 8)
++        _, _, imports_offset, symbols_offset, imports, fmt, symbols_format = \
++            struct.unpack_from('<7I', self.data, dataoff)
++        if not imports:
++            return []
++        if symbols_format:
++            raise ValueError(f'Unsupported chained symbols format {symbols_format}')
++        if fmt not in (1, 2, 3):
++            raise ValueError(f'Unsupported chained imports format {fmt}')
++        result = []
++        for index in range(imports):
++            at = dataoff + imports_offset + index * (4, 8, 16)[fmt - 1]
++            if fmt == 1:
++                raw, = struct.unpack_from('<I', self.data, at)
++                lib, weak, name_offset, addend = raw & 0xff, (raw >> 8) & 1, raw >> 9, 0
++            elif fmt == 2:
++                raw, addend = struct.unpack_from('<Ii', self.data, at)
++                lib, weak, name_offset = raw & 0xff, (raw >> 8) & 1, raw >> 9
++            else:
++                raw, addend = struct.unpack_from('<Qq', self.data, at)
++                lib, weak, name_offset = raw & 0xffff, (raw >> 16) & 1, raw >> 32
++            start = dataoff + symbols_offset + name_offset
++            end = self.data.index(b'\0', start)
++            result.append((self.data[start:end].decode(), lib, bool(weak), addend))
++        return result
++
+     def fixups(self):
+-        """Chained fixups: site va -> (target va, auth, key, diversity, address diversity)."""
++        """Chained fixups: site va -> (target va, auth, key, diversity, address diversity).
++
++        A weak-lookup import with no definition resolves to NULL and maps to None,
++        which callers turn into a zero word outside the emitted root chains.
++        """
+         found = self.command(LC_DYLD_CHAINED_FIXUPS)
+         if not found:
+             return {}
+         dataoff, _ = struct.unpack_from('<II', self.data, found[0] + 8)
+         _, starts_offset, _, _, imports, _, _ = struct.unpack_from('<7I', self.data, dataoff)
+-        if imports:
+-            raise ValueError('Chained fixup imports are not supported')
++        records = self.chained_imports() if imports else []
++        names = {}
++        if records:
++            wanted = {record[0] for record in records}
++            for value, defined in self.symbols().items():
++                for name in defined:
++                    if name not in wanted:
++                        continue
++                    if name in names and names[name] != value:
++                        raise ValueError(f'Ambiguous chained import symbol {name}')
++                    names[name] = value
+         table = dataoff + starts_offset
+         count, = struct.unpack_from('<I', self.data, table)
+         result = {}
+@@ -162,13 +206,31 @@
+                         if (value >> 30) & 3:
+                             raise ValueError('Only cache level 0 is supported')
+                         target, step = self.base + (value & 0x3fffffff), (value >> 51) & 0xfff
++                        result[site] = (target, auth, (value >> 49) & 3 if auth else None,
++                                        (value >> 32) & 0xffff if auth else None, (value >> 48) & 1 if auth else None)
++                    elif (value >> 62) & 1:
++                        ordinal = value & 0xffffff
++                        if ordinal >= len(records):
++                            raise ValueError(f'Chained bind ordinal {ordinal} is out of range')
++                        name, lib_ordinal, weak, addend = records[ordinal]
++                        target = names.get(name)
++                        step = (value >> 51) & 0x7ff
++                        if target is None:
++                            if not weak and lib_ordinal != 0xfd:
++                                raise ValueError(f'Unresolved non-weak chained import {name}')
++                            result[site] = None
++                        else:
++                            if not auth:
++                                addend += (value >> 32) & 0x7ffff
++                            target = (target + addend) & ((1 << 64) - 1)
++                            result[site] = (target, auth, (value >> 49) & 3 if auth else None,
++                                            (value >> 32) & 0xffff if auth else None,
++                                            (value >> 48) & 1 if auth else None)
+                     else:
+-                        if (value >> 62) & 1:
+-                            raise ValueError('Chained binds are not supported')
+                         offset = value & 0xffffffff if auth else (value & 0x7ffffffffff) | ((value >> 43) & 0xff) << 56
+                         target, step = self.base + offset, (value >> 51) & 0x7ff
+-                    result[site] = (target, auth, (value >> 49) & 3 if auth else None,
+-                                    (value >> 32) & 0xffff if auth else None, (value >> 48) & 1 if auth else None)
++                        result[site] = (target, auth, (value >> 49) & 3 if auth else None,
++                                        (value >> 32) & 0xffff if auth else None, (value >> 48) & 1 if auth else None)
+                     if not step:
+                         break
+                     site += step * 4
+--- a/fileset_layout.py
++++ b/fileset_layout.py
+@@ -580,6 +580,12 @@
+     for site, pointer in fixups.items():
+         new_site = layout.translate(site)
+         if new_site not in pointers:
++            if pointer is None:
++                # Weak-lookup bind with no definition: store NULL and keep the word out of the root chains.
++                at = new_site - base
++                data[at:at + 8] = bytes(8)
++                counts['unresolved_weak_bind_sites'] += 1
++                continue
+             pointers[new_site] = (layout.translate(pointer[0]),) + pointer[1:]
+             counts['pointers_without_split_record'] += 1
+     return pointers, counts
+--- a/fileset_match.py
++++ b/fileset_match.py
+@@ -1010,7 +1010,8 @@
+     original = Side(entry, fixups, entry.mapped())
+     print(f'original: {len(original.functions)} functions, {len(original.diversity)} diversities')
+     native_image = Image(native_data)
+-    native = Side(native_image, native_image.fixups(), native_image.mapped())
++    native = Side(native_image, {site: fix for site, fix in native_image.fixups().items() if fix},
++                  native_image.mapped())
+     print(f'native:   {len(native.functions)} functions, {len(native.diversity)} diversities')
+ 
+     matcher = Matcher(original, native)
+--- a/fileset_emit.py
++++ b/fileset_emit.py
+@@ -335,6 +335,14 @@
+             sites = sites_by_segment.get(segment['name'])
+             if not sites:
+                 continue
++            for offset, value in sites.items():
++                if value is None:
++                    # Unresolved weak lookup: NULL at runtime, never reached by the emitted chains.
++                    at = self.fileoff + segment['fileoff'] + offset
++                    struct.pack_into('<Q', self.data, at, 0)
++            sites = {offset: value for offset, value in sites.items() if value is not None}
++            if not sites:
++                continue
+             pages = defaultdict(list)
+             for offset in sorted(sites):
+                 pages[offset // PAGE].append(offset)
