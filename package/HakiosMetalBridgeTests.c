@@ -290,6 +290,18 @@ static void test_iosurface_userptr_submit_and_scanout(void) {
     CHECK(sub.fence == 1u && m.submits == 1u && m.last_ib_words == 64u);
     CHECK(m.flushes == 2u && c.cache_flushes == 2u);  // uptr + iosurface both flushed!
 
+    // Writing to a HMB_BO_GPU_READONLY BO MUST be rejected with -13 (-EACCES):
+    hmb_submit_bo_t sbos_ro_write[2] = {
+        { HMB_SUBMIT_BO_READ,  ib_bo.handle, 0ULL },
+        { HMB_SUBMIT_BO_WRITE, uptr_handle,  0ULL },
+    };
+    hmb_gem_submit_req_t sub_ro;
+    memset(&sub_ro, 0, sizeof(sub_ro));
+    sub_ro.nr_bos = 2u; sub_ro.nr_cmds = 1u;
+    sub_ro.bos  = (uint64_t)(uintptr_t)sbos_ro_write;
+    sub_ro.cmds = (uint64_t)(uintptr_t)&scmd;
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_SUBMIT, &sub_ro, sizeof(sub_ro)) == -13);
+
     // Future unissued fence MUST be refused:
     hmb_wait_fence_req_t wf = { 99u, 0u, { 1, 0 }, 0u, 0u };
     CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_WAIT_FENCE, &wf, sizeof(wf)) == -22);
@@ -310,7 +322,7 @@ static void test_iosurface_userptr_submit_and_scanout(void) {
     // Reject explicit PA >= 4 GiB (-75 EOVERFLOW) and missing display hook (-38 ENOSYS):
     memset(&pr, 0, sizeof(pr));
     pr.fb_pa = 0x100080000ULL; pr.width = 1800u; pr.height = 2880u; pr.stride = 7424u;
-    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -75);
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_PRESENT_SCANOUT, &pr, sizeof(pr)) == -22);  // raw PA refused
 
     ops.present_phys = NULL;
     memset(&pr, 0, sizeof(pr));
@@ -407,7 +419,7 @@ static void test_dispatch_0x79_0x7a_quota_and_deferred_retire(void) {
 
     hmb_client_t c;
     hmb_client_init(&c);
-    CHECK(hmb_client_attach_quota(&c, &qm, HMB_CLIENT_BACKGROUND) == 0);  // 16 MiB quota
+    CHECK(hmb_client_attach_quota(&c, &qm, HMB_CLIENT_BACKGROUND) == 0);  // 8 MiB quota
 
     mock_bridge_t m;
     memset(&m, 0, sizeof(m));
@@ -455,11 +467,11 @@ static void test_dispatch_0x79_0x7a_quota_and_deferred_retire(void) {
     CHECK(gp.tile_h > 0u && (gp.tile_h % HMB_A650_TILE_ALIGN_H) == 0u);
     CHECK(gp.gmem_bytes_used <= HMB_A650_GMEM_BYTES);
 
-    // 3. VA quota enforcement inside HMB_SEL_GEM_NEW (background client = 16 MiB cap)
-    hmb_gem_new_req_t b1 = { 12ULL * 1024ULL * 1024ULL, 0u, 0u };
-    hmb_gem_new_req_t b2 = {  8ULL * 1024ULL * 1024ULL, 0u, 0u };
+    // 3. VA quota enforcement inside HMB_SEL_GEM_NEW (background client = 8 MiB cap)
+    hmb_gem_new_req_t b1 = { 6ULL * 1024ULL * 1024ULL, 0u, 0u };
+    hmb_gem_new_req_t b2 = { 4ULL * 1024ULL * 1024ULL, 0u, 0u };
     CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b1, sizeof(b1)) == 0);
-    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b2, sizeof(b2)) == -12);  // exceeds 16 MiB
+    CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b2, sizeof(b2)) == -12);  // exceeds 8 MiB
 
     // 4. Deferred t970-bo-safe BO retirement inside HMB_SEL_GEM_CLOSE + HMB_SEL_GEM_SUBMIT + HMB_SEL_WAIT_FENCE
     // Allocate a second small BO so handle >= 2 (verifies .flags and .handle are NOT swapped!).
@@ -512,7 +524,7 @@ static void test_dispatch_0x79_0x7a_quota_and_deferred_retire(void) {
     CHECK(c.reaped_retires == 1u && c.live_bos == 0u);
     CHECK(qm.client_used[c.va_quota_cid] == 0ULL);
 
-    // Now 8 MiB allocation succeeds because quota was released!
+    // Now 4 MiB allocation succeeds because quota was released!
     CHECK(hmb_client_dispatch(&c, &ops, HMB_SEL_GEM_NEW, &b2, sizeof(b2)) == 0);
     hmb_client_close(&c, &ops);
     CHECK(qm.active_clients == 0u && qm.allocated_bytes == 0ULL);

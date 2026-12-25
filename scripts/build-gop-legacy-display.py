@@ -17,6 +17,7 @@ import hashlib
 import json
 from pathlib import Path
 from xnu_obj_config import xnu_recipe_path
+import shutil
 import struct
 import subprocess
 import sys
@@ -104,13 +105,42 @@ if not _have_full_inputs:
         objs.append(_pen_o)
         src_hashes[str(_pen_src.relative_to(ROOT))]=sha(_pen_src)
     _disp_is_macos27='XNU_TARGET_OS_OSX' in ' '.join(r['arguments'])
-    _disp_gop_candidates=[ROOT/'drivers/GopFramebuffer']
+    _gop_candidates=[ROOT/'drivers/GopFramebuffer']
     if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
-        _disp_gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
+        _gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
     if os.environ.get('UNIXNU_CORE'):
-        _disp_gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
-    _disp_gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
-    _disp_gop_dir=next((p for p in _disp_gop_candidates if (p/'NativeDpuBackend.h').is_file()),None)
+        _gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
+    _gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
+    _gop_dir=next((p for p in _gop_candidates
+                   if (p/'NativeLegacyDisplay.cpp').is_file()
+                   and 'NATIVE_LEGACY_MACOS' in (p/'NativeLegacyDisplay.cpp').read_text(errors='ignore')),None)
+    if _gop_dir:
+        _gop_patch_dirs=[ROOT/'patches/gopframebuffer']
+        if os.environ.get('UNIXNU_DEVICE'):
+            _gop_patch_dirs.insert(0,Path(os.environ['UNIXNU_DEVICE']).expanduser()/'patches/gopframebuffer')
+        _gop_patch_dir=next((p for p in _gop_patch_dirs if p.is_dir() and list(p.glob('*.patch'))),None)
+        if _gop_patch_dir:
+            _staged_gop=ROOT/'build/gopframebuffer/src'
+            if _staged_gop.exists():
+                shutil.rmtree(_staged_gop)
+            shutil.copytree(_gop_dir,_staged_gop,ignore=shutil.ignore_patterns('.git'))
+            _nld_txt=(_staged_gop/'NativeLegacyDisplay.cpp').read_text(encoding='utf-8',errors='ignore')
+            for _pf in sorted(_gop_patch_dir.glob('*.patch')):
+                if 'latchtick' in _pf.name and 'polledByBackend' in _nld_txt:
+                    continue
+                if 'gpuwrote' in _pf.name and 'dpuOps->querySurfaceFences;' in _nld_txt:
+                    continue
+                _rev=subprocess.run(['patch','-p1','--dry-run','-R','--batch','-i',str(_pf)],
+                                    cwd=_staged_gop,capture_output=True,text=True)
+                if _rev.returncode==0:
+                    continue
+                _res=subprocess.run(['patch','-p1','--batch','--forward','-i',str(_pf)],
+                                    cwd=_staged_gop,capture_output=True,text=True)
+                if _res.returncode:
+                    sys.exit(f'Failed to apply {_pf} to staged GopFramebuffer copy:\n{_res.stdout}\n{_res.stderr}')
+                print(f'Applied {_pf.name} to staged {_staged_gop}')
+            _gop_dir=_staged_gop
+    _disp_gop_dir=_gop_dir if (_gop_dir and (_gop_dir/'NativeDpuBackend.h').is_file()) else next((p for p in _gop_candidates if (p/'NativeDpuBackend.h').is_file()),None)
     for name in ('PipaSoundService','NativeBattery','PipaUsbHost','PipaThermal','PipaUsbC','PipaFastCharge',
                  'PipaDisplay','PipaDisplayPort','PipaHakiosMetalBridge'):
         src=ROOT/'kits/pipa'/f'{name}.cpp'
@@ -143,15 +173,6 @@ if not _have_full_inputs:
     if len(ROOT.parents)>=4:
         _kc_candidates.append(ROOT.parents[3]/'ipsw/26C5035r/kernelcache.decompressed')
     _kc_path=next((p for p in _kc_candidates if p.is_file()),None)
-    _gop_candidates=[ROOT/'drivers/GopFramebuffer']
-    if os.environ.get('UNIXNU_GOP_FRAMEBUFFER'):
-        _gop_candidates.insert(0,Path(os.environ['UNIXNU_GOP_FRAMEBUFFER']))
-    if os.environ.get('UNIXNU_CORE'):
-        _gop_candidates.append(Path(os.environ['UNIXNU_CORE'])/'drivers/GopFramebuffer')
-    _gop_candidates.append(Path('/run/media/eslam/linux/mac/unixnu-deps/UniXNU/drivers/GopFramebuffer'))
-    _gop_dir=next((p for p in _gop_candidates
-                   if (p/'NativeLegacyDisplay.cpp').is_file()
-                   and 'NATIVE_LEGACY_MACOS' in (p/'NativeLegacyDisplay.cpp').read_text(errors='ignore')),None)
     _use_macos27_display=bool(_is_macos27 and _kc_path and _gop_dir)
     if _use_macos27_display:
         kc_data=_kc_path.read_bytes()
@@ -473,24 +494,22 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
         _gmu_p=next((p for p in (
             Path(os.environ['PIPA_GMU_FIRMWARE']) if os.environ.get('PIPA_GMU_FIRMWARE') else None,
             ROOT/'.cache/firmware/gpu/a650_gmu.bin',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_gmu.bin'),
         ) if p and p.is_file()),None)
         _sqe_p=next((p for p in (
             Path(os.environ['PIPA_SQE_FIRMWARE']) if os.environ.get('PIPA_SQE_FIRMWARE') else None,
             ROOT/'.cache/firmware/linux-firmware/a650_sqe.fw',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_sqe.fw'),
         ) if p and p.is_file()),None)
         _zap_p=next((p for p in (
             Path(os.environ['PIPA_ZAP_FIRMWARE']) if os.environ.get('PIPA_ZAP_FIRMWARE') else None,
             ROOT/'.cache/firmware/gpu/a650_zap.elf',
-            Path('/run/media/eslam/linux/woa/pipa_firmware/gpu/a650_zap.elf'),
         ) if p and p.is_file()),None)
         _use_macos27_gpu=bool(_gmu_p and _sqe_p and _zap_p and (ROOT/'kits/pipa/GpuProbe.cpp').is_file())
         _use_macos27_accel=False
         if _use_macos27_gpu:
             gpu_src=ROOT/'kits/pipa/GpuProbe.cpp'
             gpu_o=fp_dir/'GpuProbe.o'
-            _cxx(gpu_src,gpu_o,extra=(
+            _adreno_hdrs=('-I',str(ROOT/'build/adreno650/src')) if (ROOT/'build/adreno650/src').is_dir() else ()
+            _cxx(gpu_src,gpu_o,extra=_adreno_hdrs+(
                 '-I',str(device_dir/'drivers/Adreno650'),
                 '-I',str(ROOT/'drivers/Adreno650'),
                 '-I',str(ROOT/'kits/ArmSmmu4K'),
@@ -1649,7 +1668,7 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
         'W void sheng_dpu_vblank_arm(_Bool enable) { (void)enable; }\n'
         'W uint64_t sheng_dpu_vblank_last_abs(void) { return 0; }\n'
         'W void pipa_dpu_vblank_telemetry(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *e, uint32_t *f, uint64_t *g) { if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; if (e) *e = 0; if (f) *f = 0; if (g) *g = 0; }\n'
-        'F _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
+        'W _Bool native_adreno_both_rings_fences(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) { (void)a; (void)b; (void)c; (void)d; return 0; }\n'
         'F _Bool native_adreno_ring_done_lockfree(uint32_t *a, uint32_t *b) { (void)a; (void)b; return 0; }\n'
         'F void native_adreno_scanout_released(void) {}\n'
         'W _Bool native_dpu_ubwc_ready(void) { return 0; }\n'
@@ -1736,8 +1755,12 @@ static_assert(sizeof(IORS232SerialStreamSync) == 0x98, "26C5035r IORS232SerialSt
             blob=fw_path.read_bytes()
             if check_elf:
                 require(len(blob)>=52 and blob[:5]==b'\x7fELF\x01',f'{fw_path} is not a 32-bit ELF')
-            else:
+            elif stem=='SqeFirmware':
                 require(len(blob)>=8 and len(blob)%4==0,f'{fw_path} is not an SQE image')
+                _sqe_ver=int.from_bytes(blob[4:8],'little')&0xfff
+                require(_sqe_ver>=0x095,f'{fw_path} SQE version 0x{_sqe_ver:03x} < 0x095 (use linux-firmware qcom/a650_sqe.fw)')
+            else:
+                require(len(blob)>=16 and len(blob)%4==0,f'{fw_path} is not a GMU block image')
             fw_c=fp_dir/f'{stem}.c';fw_o=fp_dir/f'{stem}.o'
             fw_c.write_text(
                 f'// {fw_path.name}, sha256 {hashlib.sha256(blob).hexdigest()}\n#include <stdint.h>\n'
@@ -2103,7 +2126,8 @@ run([str(probe_source) if str(arg)==str(source) else str(probe_obj) if str(arg)=
 # in libAdreno650.a, scripts/build-adreno650.py), and the GMU firmware: a650_gmu.bin of the tablet's vendor
 # partition (/firmware), kept outside Git in .cache/firmware/gpu (PIPA_GMU_FIRMWARE overrides it).
 gpu_source=ROOT/'kits/pipa/GpuProbe.cpp';gpu_obj=touch_dir/'GpuProbe.o'
-gpu_includes=['-I',str(ROOT/'drivers/Adreno650'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'kits/AdrenoFirmware'),
+_adreno_hdrs=(['-I',str(ROOT/'build/adreno650/src')] if (ROOT/'build/adreno650/src').is_dir() else [])
+gpu_includes=_adreno_hdrs+['-I',str(ROOT/'drivers/Adreno650'),'-I',str(ROOT/'kits/ArmSmmu4K'),'-I',str(ROOT/'kits/AdrenoFirmware'),
               '-I',str(ROOT/'kits/AdrenoPM4')]
 run([str(gpu_source) if str(arg)==str(source) else str(gpu_obj) if str(arg)==str(OUT/'LegacyDisplayProbe.o') else arg for arg in cmd]+
     touch_includes+gpu_includes,cwd=r['directory'])
@@ -2242,6 +2266,8 @@ sqe_firmware=Path(os.environ.get('PIPA_SQE_FIRMWARE') or ROOT/'.cache/firmware/l
 require(sqe_firmware.is_file(),f'Missing the SQE firmware {sqe_firmware} (linux-firmware\'s qcom/a650_sqe.fw from git.kernel.org)')
 sqe_blob=sqe_firmware.read_bytes()
 require(len(sqe_blob)>=8 and len(sqe_blob)%4==0,f'{sqe_firmware} is not an SQE image')
+_sqe_ver=int.from_bytes(sqe_blob[4:8],'little')&0xfff
+require(_sqe_ver>=0x095,f'{sqe_firmware} SQE version 0x{_sqe_ver:03x} < 0x095 (use linux-firmware qcom/a650_sqe.fw)')
 sqe_c=touch_dir/'SqeFirmware.c'
 sqe_c.write_text(f'// {sqe_firmware.name}, sha256 {hashlib.sha256(sqe_blob).hexdigest()}\n#include <stdint.h>\n'
                  'const uint8_t native_gpu_sqe_firmware[] __attribute__((aligned(16))) = {'+','.join(map(str,sqe_blob))+'};\n'

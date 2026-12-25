@@ -874,6 +874,102 @@ static inline void thm_util_governor_step(struct thm_util_gov_state *ust,
     }
 }
 
+static inline int thm_util_cpu_to_domain(uint32_t cpu_id) {
+    if (cpu_id < 4u) return 0;   // Silver (CPU 0..3)
+    if (cpu_id < 7u) return 1;   // Gold (CPU 4..6)
+    if (cpu_id == 7u) return 2;  // Prime (CPU 7)
+    return -1;
+}
+
+static inline uint32_t thm_util_idle_dropped_mask(const struct thm_util_gov_state *ust) {
+    if (!ust) return 0u;
+    uint32_t mask = 0u;
+    for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+        if (ust->idle_dropped[d] != 0u) mask |= (1u << d);
+    }
+    return mask;
+}
+
+static inline int thm_util_domain_needs_wake(uint32_t idle_dropped_mask, uint32_t cpu_id) {
+    int dom = thm_util_cpu_to_domain(cpu_id);
+    if (dom < 0) return 0;
+    return (idle_dropped_mask & (1u << (unsigned)dom)) != 0u ? 1 : 0;
+}
+
+static inline uint32_t thm_util_domain_cpu_mask(unsigned domain) {
+    static const uint32_t kDomMask[THM_EPSS_DOMAINS] = {
+        THM_UTIL_MASK_SILVER, THM_UTIL_MASK_GOLD, THM_UTIL_MASK_PRIME
+    };
+    return (domain < THM_EPSS_DOMAINS) ? kDomMask[domain] : 0u;
+}
+
+// Lock-free Dekker + publish-after-write EPSS commit for one CPU domain.
+// Closes the race where pipa_thermal_wake_cpu() restores resume_row on an
+// idle-exit and thermalThread's in-flight poll then overwrites EPSS with the
+// older idle-floor row. Paired with seq_cst OR of pipa_cpu_active_mask and
+// seq_cst load of pipa_thermal_idle_dropped_mask in processor_state_update_from_thread().
+// Returns 1 if an idle-drop was aborted/rolled back due to concurrent CPU wake, 0 otherwise.
+static inline int thm_util_commit_domain_opp(
+    unsigned dom,
+    struct thm_util_gov_state *ust,
+    struct thm_governor_state *gov,
+    const struct thm_epss_lut *lut,
+    unsigned resume_row,
+    volatile uint32_t *idle_dropped_mask,
+    const volatile uint32_t *active_cpu_mask,
+    void (*write_opp)(void *ctx, unsigned row),
+    void *ctx) {
+    if (dom >= THM_EPSS_DOMAINS || !gov || !lut || lut->count == 0u || !write_opp) return 0;
+    const uint32_t bit = 1u << dom;
+    const uint32_t dom_cpus = thm_util_domain_cpu_mask(dom);
+    if (resume_row >= lut->count) resume_row = lut->count - 1u;
+
+    if (!ust || !ust->idle_dropped[dom]) {
+        if (idle_dropped_mask) {
+            __atomic_fetch_and(idle_dropped_mask, ~bit, __ATOMIC_RELEASE);
+        }
+        unsigned row = gov->target_row[dom];
+        if (row >= lut->count) row = lut->count - 1u;
+        write_opp(ctx, row);
+        return 0;
+    }
+
+    if (active_cpu_mask &&
+        (__atomic_load_n(active_cpu_mask, __ATOMIC_SEQ_CST) & dom_cpus) != 0u) {
+        if (idle_dropped_mask) {
+            __atomic_fetch_and(idle_dropped_mask, ~bit, __ATOMIC_ACQ_REL);
+        }
+        ust->idle_dropped[dom] = 0u;
+        ust->idle_streak[dom] = 0u;
+        gov->target_row[dom] = resume_row;
+        gov->target_khz[dom] = lut->freq_khz[resume_row];
+        write_opp(ctx, resume_row);
+        return 1;
+    }
+
+    unsigned floor_row = gov->target_row[dom];
+    if (floor_row >= lut->count) floor_row = lut->count - 1u;
+    write_opp(ctx, floor_row);
+
+    if (idle_dropped_mask) {
+        __atomic_fetch_or(idle_dropped_mask, bit, __ATOMIC_SEQ_CST);
+    }
+
+    if (active_cpu_mask &&
+        (__atomic_load_n(active_cpu_mask, __ATOMIC_SEQ_CST) & dom_cpus) != 0u) {
+        if (idle_dropped_mask) {
+            __atomic_fetch_and(idle_dropped_mask, ~bit, __ATOMIC_ACQ_REL);
+        }
+        ust->idle_dropped[dom] = 0u;
+        ust->idle_streak[dom] = 0u;
+        gov->target_row[dom] = resume_row;
+        gov->target_khz[dom] = lut->freq_khz[resume_row];
+        write_opp(ctx, resume_row);
+        return 1;
+    }
+    return 0;
+}
+
 // SM8250 RPMh Bus Clock Manager (BCM) TCS vote encoder for LPDDR5 (MC0) & System Hub (SHUB).
 // Encoding matches mainline Linux drivers/interconnect/qcom/bcm-voter.c:
 //   bits [13:0]  = x (average bandwidth floor, saturated to 0x3fff)

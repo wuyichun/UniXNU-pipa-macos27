@@ -1210,13 +1210,16 @@ void wifiAutoJoin(void *, wait_result_t) {
     const size_t sl = strlen(ssid), pl = strlen(psk);
     IOLog("PipaWifiPcie: auto join thread: network name %zu bytes, key %zu bytes\n", sl, pl);
     unsigned lastCount = ~0u;
-    for (unsigned round = 0; round < 110; ++round) {
-        IOSleep(5000);
+    unsigned downRounds = 0;   // rounds in a row without a link
+    for (unsigned round = 0; !__atomic_load_n(&gWifi.stopRequested, __ATOMIC_ACQUIRE); ++round) {
+        IOSleep(downRounds < 24u ? 5000 : 30000);   // back off after about 2 minutes without a link
         if (!&nw_wifi_status_get || !&nw_wifi_bss_count || !&nw_wifi_bss_get || !&nw_wifi_scan) break;
         nw_wifi_status st = {};
         nw_wifi_status_get(&st);
+        downRounds = st.state == NW_STA_UP ? 0u : downRounds + 1u;
         const int n = nw_wifi_bss_count();
-        if (static_cast<unsigned>(n) != lastCount || (round % 6u) == 0u) {
+        // Detailed scan lines only early in the boot: the RAM log is small and this loop no longer ends.
+        if (round < 110u && (static_cast<unsigned>(n) != lastCount || (round % 6u) == 0u)) {
             lastCount = static_cast<unsigned>(n);
             int best = -128, b24 = 0, b5 = 0;
             bool found = false;
@@ -1262,7 +1265,7 @@ void wifiAutoJoin(void *, wait_result_t) {
         if (st.state != NW_STA_UP && (round % 12u) == 3u && &pipa_airport_history) pipa_airport_history();
         if (&pipa_airport_link_hidden && pipa_airport_link_hidden()) continue;   // the radio is switched off
         if (st.state == NW_STA_UP) {
-            if ((round % 2u) == 0u)
+            if (round < 110u ? (round % 2u) == 0u : (round % 60u) == 0u)
                 IOLog("PipaWifiPcie: link up freq=%u rssi=%d rate=%u00kbps tx=%u/%u rx=%u\n", st.freq_mhz, st.signal_dbm,
                       st.tx_rate_100kbps, gWifi.txQueued, gWifi.txDropped, gWifi.rxFrames);
             continue;
@@ -2218,6 +2221,12 @@ extern "C" int pipa_wifi_resume(void) {
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_STATUS, 0xffffffffu);
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_MASK, 0u);
         wr32(gWifi.dbi.va, WPB_DBI_MSI_INTR0_ENABLE, 0xffffffffu);
+    }
+    // Suspend reported the link down; report it again if the station is still joined.
+    if (&nw_wifi_status_get) {
+        nw_wifi_status st = {};
+        nw_wifi_status_get(&st);
+        if (st.state == NW_STA_UP) wifiEvLinkUpdate(&st);
     }
     signalWorkerWake();
     IOLog("PipaWifiPcie: resume (count=%u)\n", gWifiPm.resume_count);

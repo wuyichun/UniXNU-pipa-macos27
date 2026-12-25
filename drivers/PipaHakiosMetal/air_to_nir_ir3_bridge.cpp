@@ -162,9 +162,19 @@ static int lower_air_function_to_nir(llvm::Function &fn,
         return nullptr;
     };
 
-    // Map stage entry arguments to NIR inputs / system values.
+    // Map stage entry arguments to NIR inputs / system values, and record pointer bindings.
+    std::unordered_map<const llvm::Value *, uint32_t> ssbo_bindings;
+    std::unordered_map<const llvm::Value *, uint32_t> ubo_bindings;
+    uint32_t next_ssbo_binding = 0u;
+    uint32_t next_ubo_binding = 0u;
     unsigned in_loc = 0;
     for (llvm::Argument &arg : fn.args()) {
+        if (arg.getType()->isPointerTy()) {
+            unsigned pas = arg.getType()->getPointerAddressSpace();
+            if (pas == 1u) ssbo_bindings[&arg] = next_ssbo_binding++;
+            else if (pas == 2u) ubo_bindings[&arg] = next_ubo_binding++;
+            continue;
+        }
         if (stage == MESA_SHADER_VERTEX) {
             nir_variable *var = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "vs_in");
             var->data.location = VERT_ATTRIB_GENERIC0 + in_loc++;
@@ -208,7 +218,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                        opc == llvm::Instruction::Mul) {
                 nir_def *lhs = get_val(inst.getOperand(0));
                 nir_def *rhs = get_val(inst.getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 if (opc == llvm::Instruction::Add)      vmap[&inst] = nir_iadd(&b, lhs, rhs);
                 else if (opc == llvm::Instruction::Sub) vmap[&inst] = nir_isub(&b, lhs, rhs);
                 else                                    vmap[&inst] = nir_imul(&b, lhs, rhs);
@@ -243,7 +256,12 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                     nir_def *a0 = get_val(call->getArgOperand(0));
                     nir_def *a1 = get_val(call->getArgOperand(1));
                     nir_def *a2 = get_val(call->getArgOperand(2));
-                    if (!a0 || !a1 || !a2) { ralloc_free(b.shader); return -ENOSYS; }
+                    if (!a0 || !a1 || !a2 ||
+                        a0->bit_size != a1->bit_size || a0->bit_size != a2->bit_size ||
+                        a0->num_components != a1->num_components || a0->num_components != a2->num_components) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
                     vmap[&inst] = nir_ffma(&b, a0, a1, a2);
                 } else {
                     // Unsupported AIR intrinsic: fail explicitly instead of emitting invalid IR3.
@@ -276,16 +294,26 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 nir_def *elt = get_val(inst.getOperand(1));
                 const auto *idx = llvm::dyn_cast<llvm::ConstantInt>(inst.getOperand(2));
                 if (!elt || !idx) { ralloc_free(b.shader); return -ENOSYS; }
+                uint64_t raw_lane = idx->getZExtValue();
+                if (raw_lane >= 4u) { ralloc_free(b.shader); return -ENOSYS; }
+                unsigned lane = static_cast<unsigned>(raw_lane);
+                unsigned out_comps = (vec && vec->num_components > lane + 1u) ? vec->num_components : 4u;
+                if (out_comps > 4u) { ralloc_free(b.shader); return -ENOSYS; }
+                if (vec && vec->bit_size != elt->bit_size) { ralloc_free(b.shader); return -ENOSYS; }
                 nir_def *comps[4];
-                unsigned lane = static_cast<unsigned>(idx->getZExtValue()) & 3u;
-                for (unsigned c = 0; c < 4u; ++c) {
-                    comps[c] = (c == lane) ? elt : (vec ? nir_channel(&b, vec, c) : nir_imm_float(&b, 0.0f));
+                for (unsigned c = 0; c < out_comps; ++c) {
+                    if (c == lane) comps[c] = elt;
+                    else if (vec && c < vec->num_components) comps[c] = nir_channel(&b, vec, c);
+                    else comps[c] = nir_imm_zero(&b, 1, elt->bit_size);
                 }
-                vmap[&inst] = nir_vec(&b, comps, 4);
+                vmap[&inst] = nir_vec(&b, comps, out_comps);
             } else if (const auto *fcmp = llvm::dyn_cast<llvm::FCmpInst>(&inst)) {
                 nir_def *lhs = get_val(fcmp->getOperand(0));
                 nir_def *rhs = get_val(fcmp->getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 switch (fcmp->getPredicate()) {
                     case llvm::CmpInst::FCMP_OEQ: case llvm::CmpInst::FCMP_UEQ: vmap[&inst] = nir_feq(&b, lhs, rhs); break;
                     case llvm::CmpInst::FCMP_ONE: case llvm::CmpInst::FCMP_UNE: vmap[&inst] = nir_fneu(&b, lhs, rhs); break;
@@ -298,7 +326,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
             } else if (const auto *icmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
                 nir_def *lhs = get_val(icmp->getOperand(0));
                 nir_def *rhs = get_val(icmp->getOperand(1));
-                if (!lhs || !rhs) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!lhs || !rhs || lhs->bit_size != rhs->bit_size || lhs->num_components != rhs->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 switch (icmp->getPredicate()) {
                     case llvm::CmpInst::ICMP_EQ:  vmap[&inst] = nir_ieq(&b, lhs, rhs); break;
                     case llvm::CmpInst::ICMP_NE:  vmap[&inst] = nir_ine(&b, lhs, rhs); break;
@@ -312,7 +343,10 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 nir_def *cond = get_val(sel->getCondition());
                 nir_def *tv   = get_val(sel->getTrueValue());
                 nir_def *fv   = get_val(sel->getFalseValue());
-                if (!cond || !tv || !fv) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!cond || !tv || !fv || tv->bit_size != fv->bit_size || tv->num_components != fv->num_components) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
                 vmap[&inst] = nir_bcsel(&b, cond, tv, fv);
             } else if (opc == llvm::Instruction::FPTrunc) {
                 nir_def *src = get_val(inst.getOperand(0));
@@ -324,29 +358,56 @@ static int lower_air_function_to_nir(llvm::Function &fn,
                 vmap[&inst] = nir_f2f32(&b, src);
             } else if (const auto *ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
                 unsigned as = ld->getPointerAddressSpace();
+                const llvm::Value *base = ld->getPointerOperand()->stripPointerCasts();
                 nir_def *off = nir_imm_int(&b, 0);
                 if (as == 3u) {
-                    // Metal threadgroup shared memory (addrspace 3)
+                    // Only lower proven zero-offset shared pointers; reject non-zero GEPs.
+                    if (!llvm::isa<llvm::GlobalVariable>(base) && !llvm::isa<llvm::Argument>(base)) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
                     vmap[&inst] = nir_load_shared(&b, 1, 32, off);
                 } else if (as == 2u) {
-                    // Metal constant/UBO buffer (addrspace 2)
-                    vmap[&inst] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                    auto bit = ubo_bindings.find(base);
+                    if (bit == ubo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    vmap[&inst] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, (int32_t)bit->second), off, .align_mul = 16);
                 } else if (as == 1u) {
-                    // Metal device/SSBO buffer (addrspace 1)
-                    vmap[&inst] = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0), off, .align_mul = 16);
+                    auto bit = ssbo_bindings.find(base);
+                    if (bit == ssbo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    vmap[&inst] = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, (int32_t)bit->second), off, .align_mul = 16);
                 } else {
                     ralloc_free(b.shader);
                     return -ENOSYS;
                 }
             } else if (const auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
                 unsigned as = st->getPointerAddressSpace();
+                const llvm::Value *base = st->getPointerOperand()->stripPointerCasts();
                 nir_def *val = get_val(st->getValueOperand());
-                if (!val) { ralloc_free(b.shader); return -ENOSYS; }
+                if (!val || val->bit_size != 32u || val->num_components == 0u || val->num_components > 4u) {
+                    ralloc_free(b.shader);
+                    return -ENOSYS;
+                }
+                const unsigned wmask = (1u << val->num_components) - 1u;
                 nir_def *off = nir_imm_int(&b, 0);
                 if (as == 3u) {
-                    nir_store_shared(&b, val, off, .write_mask = 0x1u);
+                    if (!llvm::isa<llvm::GlobalVariable>(base) && !llvm::isa<llvm::Argument>(base)) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    nir_store_shared(&b, val, off, .write_mask = wmask);
                 } else if (as == 1u) {
-                    nir_store_ssbo(&b, val, nir_imm_int(&b, 0), off, .write_mask = 0xFu);
+                    auto bit = ssbo_bindings.find(base);
+                    if (bit == ssbo_bindings.end()) {
+                        ralloc_free(b.shader);
+                        return -ENOSYS;
+                    }
+                    nir_store_ssbo(&b, val, nir_imm_int(&b, (int32_t)bit->second), off, .write_mask = wmask);
                 } else {
                     ralloc_free(b.shader);
                     return -ENOSYS;
@@ -433,7 +494,7 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     if (!entry || entry->isDeclaration()) return -ENOENT;
 
     // 3. Lower Apple AIR LLVM IR -> Mesa NIR.
-    gl_shader_stage mesa_stage = to_mesa_stage(opts->stage);
+    gl_shader_stage mesa_stage = to_mesa_stage(info->has_explicit_stage ? info->stage : opts->stage);
     nir_shader *nir = nullptr;
     bool uses_tex = false;
     fprintf(stderr, "PipaIR3: 5 lower_air enter stage=%d\n", (int)mesa_stage); fflush(stderr);
@@ -477,6 +538,12 @@ extern "C" int pipa_mesa_ir3_compile_air(const uint8_t *metallib, size_t len,
     out->uses_texture    = uses_tex ? 1u : 0u;
     out->is_mock         = 0u;  // Real Adreno 650 libfreedreno_ir3 binary.
 
+    // Adreno 650 (a6xx_gen3): 64-vec4 merged register file, 6-bit footprints (0..63).
+    if (out->full_regs > 63u || out->half_regs > 63u ||
+        (out->full_regs + ((out->half_regs + 1u) / 2u)) > 64u) {
+        ir3_shader_destroy(shader);
+        return -E2BIG;
+    }
     // Pack A6XX_SP_{VS,FS,CS}_CTRL_REG0 (threadsize=FOUR_QUADS / bit0=0, halfregfootprint, fullregfootprint).
     const uint32_t hregs = out->half_regs & 0x3Fu;
     const uint32_t fregs = out->full_regs & 0x3Fu;

@@ -40,6 +40,8 @@ void pipa_thermal_static_init(void) __asm__("__GLOBAL__sub_I_PipaThermal.cpp");
 
 extern volatile int32_t native_battery_temp_mc __attribute__((weak_import));
 extern volatile uint32_t pipa_cpu_active_mask __attribute__((weak_import));
+volatile uint32_t pipa_thermal_idle_dropped_mask = 0u;
+void pipa_thermal_wake_cpu(uint32_t cpu_id);
 
 char native_thermal_row[160];
 volatile int32_t native_thermal_stats[16];
@@ -51,6 +53,7 @@ struct thm_overtemp_state gOvertemp;
 struct thm_telemetry_cache gTelCache;
 struct thm_l3_gov_state gL3Gov;
 struct thm_util_gov_state gUtilGov;
+volatile uint32_t gUtilResumeRow[THM_EPSS_DOMAINS] = {0u, 0u, 0u};
 struct thm_epss_lut gL3Lut;
 struct thm_aux_therms gAuxTherms;
 volatile uint32_t *gEpssL3 = nullptr;
@@ -342,17 +345,31 @@ __attribute__((minsize)) void checkTsensIrqReadiness() {
           THM_TSENS1_IRQ_UPLOW_INTID, THM_TSENS1_IRQ_CRIT_INTID, r1);
 }
 
-void applyEpssTargets(const struct thm_governor_state &gov) {
+void writeEpssDomainOpp(void *vctx, unsigned row) {
+    volatile uint32_t *epss = static_cast<volatile uint32_t *>(vctx);
+    if (epss[THM_EPSS_REG_PERF_STATE / 4u] != row) {
+        epss[THM_EPSS_REG_PERF_STATE / 4u] = row;
+        dsbBarrier();
+    }
+}
+
+void applyEpssTargets(struct thm_governor_state &gov) {
     if (gMode < 2u) return;
+    const volatile uint32_t *activeMaskPtr =
+        (&pipa_cpu_active_mask != nullptr) ? &pipa_cpu_active_mask : nullptr;
     for (unsigned d = 0; d < THM_EPSS_DOMAINS; ++d) {
         if (!gEpss[d] || gLuts[d].count == 0u) continue;
-        unsigned row = gov.target_row[d];
-        if (row >= gLuts[d].count) row = gLuts[d].count - 1u;
-        uint32_t cur = gEpss[d][THM_EPSS_REG_PERF_STATE / 4u];
-        if (cur != row) {
-            gEpss[d][THM_EPSS_REG_PERF_STATE / 4u] = row;
-            dsbBarrier();
-        }
+        unsigned resumeRow = __atomic_load_n(&gUtilResumeRow[d], __ATOMIC_ACQUIRE);
+        thm_util_commit_domain_opp(
+            d,
+            gUtilDvfsEnabled ? &gUtilGov : nullptr,
+            &gov,
+            &gLuts[d],
+            resumeRow,
+            &pipa_thermal_idle_dropped_mask,
+            activeMaskPtr,
+            writeEpssDomainOpp,
+            const_cast<uint32_t *>(gEpss[d]));
     }
     // Demand-proportional L3 EPSS (0x18590000) scaling with step hysteresis (pipa-l3-epss=<0|1>, default 1).
     if (gEpssL3 && gL3Valid && gL3WriteEnabled && gL3Lut.count > 0u) {
@@ -406,11 +423,18 @@ void thermalThread(void *, wait_result_t) {
         }
 
         thm_governor_step_profile(&gGov, &snap, gLuts, domState, gProfile);
+        for (unsigned d = 0u; d < THM_EPSS_DOMAINS; ++d) {
+            unsigned r = gGov.target_row[d];
+            if (gLuts[d].count > 0u && r >= gLuts[d].count) r = gLuts[d].count - 1u;
+            __atomic_store_n(&gUtilResumeRow[d], r, __ATOMIC_RELEASE);
+        }
         if (gUtilDvfsEnabled) {
             lastActiveMask = (&pipa_cpu_active_mask != nullptr)
                 ? __atomic_load_n(&pipa_cpu_active_mask, __ATOMIC_RELAXED)
                 : 0xFFu;
             thm_util_governor_step(&gUtilGov, &gGov, gLuts, lastActiveMask);
+        } else {
+            __atomic_store_n(&pipa_thermal_idle_dropped_mask, 0u, __ATOMIC_RELEASE);
         }
         // Compare settled DOMAIN_STATE against the prior cycle's requested OPP
         // (eliminates false lmh=7 spikes on tier 1 -> 0 transitions and post-util-DVFS updates).
@@ -526,6 +550,28 @@ void thermalThread(void *, wait_result_t) {
 }
 
 }  // namespace
+
+
+// Lock-free, scheduler-safe fast-path called from processor_state_update_from_thread()
+// (under pset_lock with interrupts disabled) when a core leaves idle while its cluster
+// is idle-dropped by util-DVFS. Restores the cluster's thermal-approved EPSS OPP
+// immediately (< 1 us) instead of waiting up to 1.5 s for the next thermal poll.
+extern "C" void pipa_thermal_wake_cpu(uint32_t cpu_id) {
+    if (gMode < 2u || !gUtilDvfsEnabled) return;
+    int dom = thm_util_cpu_to_domain(cpu_id);
+    if (dom < 0) return;
+    const uint32_t bit = 1u << static_cast<unsigned>(dom);
+    const uint32_t prev = __atomic_fetch_and(&pipa_thermal_idle_dropped_mask, ~bit, __ATOMIC_ACQ_REL);
+    if ((prev & bit) == 0u) return;
+    volatile uint32_t *epss = gEpss[dom];
+    if (!epss || gLuts[dom].count == 0u) return;
+    uint32_t row = __atomic_load_n(&gUtilResumeRow[dom], __ATOMIC_ACQUIRE);
+    if (row >= gLuts[dom].count) row = gLuts[dom].count - 1u;
+    if (epss[THM_EPSS_REG_PERF_STATE / 4u] != row) {
+        epss[THM_EPSS_REG_PERF_STATE / 4u] = row;
+        dsbBarrier();
+    }
+}
 
 extern "C" int32_t pipa_thermal_max_temp_mc(void) {
     int32_t cpu_mc = __atomic_load_n(&native_thermal_stats[1], __ATOMIC_ACQUIRE);

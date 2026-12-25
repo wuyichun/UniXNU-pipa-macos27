@@ -23,6 +23,11 @@
 extern "C" {
 #endif
 
+// Dedicated GPU VA carveout disjoint from NativeAdreno's [0x04000000, 0x78000000) aperture,
+// inside the 31-bit (2 GiB) GPU SMMU CB0 aperture [0x00000000, 0x80000000).
+#define HAKIOS_GPU_VA_BASE  0x78000000ULL
+#define HAKIOS_GPU_VA_SIZE  0x08000000ULL  // 128 MiB ([0x78000000, 0x80000000))
+
 // ============================================================================
 // 1. Backend Selection (`pipa-metal=turnip` default; `pipa-metal=hakios` opt-in)
 // ============================================================================
@@ -57,8 +62,8 @@ static inline enum hmb_metal_backend hmb_resolve_backend(const char *boot_arg_va
 #define HMB_A650_HIGHEST_BANK_BIT       16u          // freedreno_devices.py:534 & GpuProbe.cpp:1038
 #define HMB_A650_UBWC_SWIZZLE           6u           // GpuProbe.cpp:1038 (L2+L3)
 #define HMB_A650_MACROTILE_MODE         1u           // GpuProbe.cpp:1038 (8-channel)
-#define HMB_A650_VA_START               0x20000000ULL
-#define HMB_A650_VA_SIZE                0x60000000ULL
+#define HMB_A650_VA_START               HAKIOS_GPU_VA_BASE
+#define HMB_A650_VA_SIZE                HAKIOS_GPU_VA_SIZE
 
 #define HMB_PAGE_SIZE                   4096ULL
 #define HMB_MAX_BO_BYTES                (256ULL << 20)  // 256 MiB per BO
@@ -387,12 +392,12 @@ static inline int hmb_a650_plan_gmem_tiles(uint32_t fb_w, uint32_t fb_h, uint32_
     return 0;
 }
 
-// Multi-Client Priority VA Quota Manager (1.5 GiB A650 Aperture):
-#define HMB_VA_APERTURE_BASE        0x20000000ULL
-#define HMB_VA_APERTURE_SIZE        0x60000000ULL  // 1.5 GiB usable within 2 GiB bank 0
-#define HMB_VA_QUOTA_WINDOWSERVER   (768ULL * 1024ULL * 1024ULL)
-#define HMB_VA_QUOTA_FOREGROUND     (80ULL * 1024ULL * 1024ULL)
-#define HMB_VA_QUOTA_BACKGROUND     (16ULL * 1024ULL * 1024ULL)
+// Multi-Client Priority VA Quota Manager (disjoint 128 MiB carveout inside CB0 2 GiB aperture):
+#define HMB_VA_APERTURE_BASE        HAKIOS_GPU_VA_BASE
+#define HMB_VA_APERTURE_SIZE        HAKIOS_GPU_VA_SIZE
+#define HMB_VA_QUOTA_WINDOWSERVER   (64ULL * 1024ULL * 1024ULL)
+#define HMB_VA_QUOTA_FOREGROUND     (32ULL * 1024ULL * 1024ULL)
+#define HMB_VA_QUOTA_BACKGROUND     (8ULL * 1024ULL * 1024ULL)
 #define HMB_MAX_CONCURRENT_CLIENTS  32u
 
 typedef enum {
@@ -434,8 +439,8 @@ static inline int hmb_va_client_open(hmb_va_quota_mgr_t *m, hmb_client_tier_t ti
 
 static inline int hmb_va_client_reserve(hmb_va_quota_mgr_t *m, int cid, uint64_t bytes) {
     if (!m || cid < 0 || (uint32_t)cid >= HMB_MAX_CONCURRENT_CLIENTS || !m->client_alive[cid]) return -22;
-    if (m->client_used[cid] + bytes > m->client_quota[cid]) return -12;
-    if (m->allocated_bytes + bytes > m->total_aperture) return -12;
+    if (bytes > m->client_quota[cid] - m->client_used[cid]) return -12;
+    if (bytes > m->total_aperture - m->allocated_bytes) return -12;
     m->client_used[cid] += bytes;
     m->allocated_bytes += bytes;
     return 0;
@@ -591,12 +596,35 @@ static inline void hmb_free_iova(hmb_client_t *c, uint64_t iova, uint64_t size) 
     if (!c || iova < HMB_A650_VA_START || size == 0ULL) return;
     uint64_t aligned = (size + HMB_PAGE_SIZE - 1ULL) & ~(HMB_PAGE_SIZE - 1ULL);
     uint64_t span = aligned + HMB_PAGE_SIZE;
-    if (iova + span == c->next_va) {
-        c->next_va = iova;
+    uint64_t start = iova;
+    // Coalesce with any adjacent free_va ranges (both before and after).
+    int merged = 1;
+    while (merged) {
+        merged = 0;
+        for (uint32_t i = 0u; i < c->free_va_count; ++i) {
+            uint64_t fs = c->free_va[i].start;
+            uint64_t fp = c->free_va[i].span;
+            if (fs + fp == start) {
+                start = fs;
+                span += fp;
+                c->free_va[i] = c->free_va[--c->free_va_count];
+                merged = 1;
+                break;
+            }
+            if (start + span == fs) {
+                span += fp;
+                c->free_va[i] = c->free_va[--c->free_va_count];
+                merged = 1;
+                break;
+            }
+        }
+    }
+    if (start + span == c->next_va) {
+        c->next_va = start;
         return;
     }
     if (c->free_va_count < HMB_MAX_BOS) {
-        c->free_va[c->free_va_count].start = iova;
+        c->free_va[c->free_va_count].start = start;
         c->free_va[c->free_va_count].span = span;
         c->free_va_count++;
     }
@@ -628,8 +656,10 @@ static inline int hmb_alloc_iova(hmb_client_t *c, uint64_t size, uint64_t *iova_
 
 static inline uint64_t hmb_timeout_ns(const hmb_timespec_t *ts) {
     if (!ts || ts->seconds < 0 || ts->nanoseconds < 0) return 0ULL;
-    if (ts->seconds > 60) return 60000000000ULL;
-    return (uint64_t)ts->seconds * 1000000000ULL + (uint64_t)ts->nanoseconds;
+    if (ts->seconds >= 60) return 60000000000ULL;
+    uint64_t ns = (ts->nanoseconds >= 1000000000) ? 999999999ULL : (uint64_t)ts->nanoseconds;
+    uint64_t total = (uint64_t)ts->seconds * 1000000000ULL + ns;
+    return (total > 60000000000ULL) ? 60000000000ULL : total;
 }
 
 static inline void hmb_finalize_bo_slot(hmb_client_t *c, const hmb_ops_t *ops, hmb_bo_entry_t *bo) {
@@ -667,16 +697,20 @@ static inline uint32_t hmb_reap_retired_bos(hmb_client_t *c, const hmb_ops_t *op
 
 static inline void hmb_client_close(hmb_client_t *c, const hmb_ops_t *ops) {
     if (!c || !c->open) return;
+    int gpu_idle = 1;
     if (c->last_fence != 0u && ops && ops->wait_fence) {
-        (void)ops->wait_fence(ops->ctx, c->last_fence, 2000000000ULL);
-        hmb_client_mark_fence_complete(c, c->last_fence);
+        if (ops->wait_fence(ops->ctx, c->last_fence, 2000000000ULL) == 0) {
+            hmb_client_mark_fence_complete(c, c->last_fence);
+        } else {
+            gpu_idle = 0;  // GPU may still use the memory: leak it rather than free it
+        }
     }
-    for (uint32_t i = 0u; i < HMB_MAX_BOS; ++i) {
+    for (uint32_t i = 0u; gpu_idle && i < HMB_MAX_BOS; ++i) {
         if (c->bos[i].in_use) {
             hmb_finalize_bo_slot(c, ops, &c->bos[i]);
         }
     }
-    if (c->va_quota_mgr && c->va_quota_cid >= 0) {
+    if (gpu_idle && c->va_quota_mgr && c->va_quota_cid >= 0) {
         hmb_va_client_close(c->va_quota_mgr, c->va_quota_cid);
         c->va_quota_mgr = NULL;
         c->va_quota_cid = -1;
@@ -850,30 +884,38 @@ static inline int hmb_handle_present_scanout(hmb_client_t *c, const hmb_ops_t *o
         return -38;
     }
 
-    uint64_t pa = req->fb_pa;
+    // Never scan out a caller-supplied physical address: only a BO this client owns.
+    if (req->handle == 0u) return -22;
+    uint64_t pa = 0ULL;
     uint32_t w  = req->width;
     uint32_t h  = req->height;
     uint32_t st = req->stride;
 
     if (req->handle != 0u) {
         hmb_bo_entry_t *bo = hmb_find_bo(c, req->handle);
-        if (!bo) return -2;  // ENOENT
+        if (!bo || bo->retire_requested) return -2;  // ENOENT
         // Ensure GPU finished rendering into this surface before DPU scanout flips to it:
         if (bo->last_fence != 0u && ops->wait_fence) {
-            int wrc = ops->wait_fence(ops->ctx, bo->last_fence, 1000000000ULL);
+            uint32_t wait_f = bo->last_fence;
+            int wrc = ops->wait_fence(ops->ctx, wait_f, 1000000000ULL);
             if (wrc != 0) {
                 req->status = wrc;
                 return wrc;
             }
+            bo = hmb_find_bo(c, req->handle);
+            if (!bo || bo->retire_requested) return -2;
         }
         if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
             ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
             c->cache_flushes++;
         }
-        if (pa == 0ULL) pa = bo->phys_addr + bo->offset;
+        if (bo->phys_addr == 0ULL || bo->phys_addr > UINT64_MAX - bo->offset) return -22;
+        pa = bo->phys_addr + bo->offset;
         if (w == 0u)    w  = bo->width;
         if (h == 0u)    h  = bo->height;
         if (st == 0u)   st = bo->row_bytes;
+        if (bo->offset > bo->size || (uint64_t)st * (uint64_t)h > bo->size - bo->offset ||
+            (uint64_t)w * 4ULL > (uint64_t)st) return -22;
     }
 
     if (pa == 0ULL || (pa & 15ULL) != 0ULL || w == 0u || h == 0u || st < w * 4u) return -22;
@@ -1012,6 +1054,7 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
         for (uint32_t i = 0u; i < r->nr_bos; ++i) {
             hmb_bo_entry_t *bo = hmb_find_bo(c, bos[i].handle);
             if (!bo || bo->retire_requested) return -2;
+            if ((bos[i].flags & HMB_SUBMIT_BO_WRITE) && (bo->flags & HMB_BO_GPU_READONLY)) return -13;
             resolved[i] = bo;
             if ((bo->flags & HMB_BO_FLAG_CACHED) && ops->flush_cache) {
                 ops->flush_cache(ops->ctx, bo->backing, bo->phys_addr, bo->size);
@@ -1134,9 +1177,10 @@ static inline int hmb_client_dispatch(hmb_client_t *c, const hmb_ops_t *ops,
     case HMB_SEL_SHADER_CACHE_V3: {
         if (io_size < sizeof(hmb_shader_cache_v3_hdr_t)) return -22;
         const hmb_shader_cache_v3_hdr_t *hdr = (const hmb_shader_cache_v3_hdr_t *)io_buf;
-        if (io_size >= sizeof(hmb_shader_cache_v3_hdr_t) + hdr->payload_bytes) {
+        const size_t avail = io_size - sizeof(hmb_shader_cache_v3_hdr_t);
+        if (hdr->payload_bytes <= avail) {
             const uint8_t *payload = ((const uint8_t *)io_buf) + sizeof(hmb_shader_cache_v3_hdr_t);
-            return hmb_shader_cache_v3_validate_full(hdr, payload, io_size - sizeof(hmb_shader_cache_v3_hdr_t));
+            return hmb_shader_cache_v3_validate_full(hdr, payload, avail);
         }
         return hmb_shader_cache_v3_validate(hdr);
     }
@@ -1198,8 +1242,8 @@ static inline uint32_t hmb_pm4_odd_parity(uint32_t v) {
 
 static inline uint32_t hmb_pm4_pkt7_hdr(uint32_t opcode, uint32_t count) {
     uint32_t p_op  = hmb_pm4_odd_parity(opcode & 0x7Fu);
-    uint32_t p_cnt = hmb_pm4_odd_parity(count & 0x7FFFu);
-    return (7u << 28) | ((opcode & 0x7Fu) << 16) | (p_op << 23) | (count & 0x7FFFu) | (p_cnt << 15);
+    uint32_t p_cnt = hmb_pm4_odd_parity(count & 0x3FFFu);
+    return (7u << 28) | ((opcode & 0x7Fu) << 16) | (p_op << 23) | (count & 0x3FFFu) | (p_cnt << 15);
 }
 
 static inline void hmb_pt_mgr_init(hmb_pt_manager_t *m) {

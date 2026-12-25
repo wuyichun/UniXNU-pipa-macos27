@@ -152,7 +152,13 @@ int pipa_hm_bo_import_iosurface(pipa_hm_device_t *dev, uint32_t surface_id, pipa
     if (rc != 0) return rc;
     uint64_t iova = 0ULL;
     rc = hm_fetch_iova(dev, req.handle, &iova);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        hmb_gem_close_req_t cl;
+        cl.handle = req.handle;
+        cl.pad = 0u;
+        (void)dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_GEM_CLOSE, &cl, sizeof(cl));
+        return rc;
+    }
     out->handle       = req.handle;
     out->size         = req.size;
     out->iova         = iova;
@@ -173,7 +179,13 @@ int pipa_hm_bo_import_userptr(pipa_hm_device_t *dev, uint64_t user_addr, uint64_
     if (rc != 0) return rc;
     uint64_t iova = 0ULL;
     rc = hm_fetch_iova(dev, req.handle, &iova);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        hmb_gem_close_req_t cl;
+        cl.handle = req.handle;
+        cl.pad = 0u;
+        (void)dev->transport.call(dev->transport.ctx, PIPA_HM_SEL_GEM_CLOSE, &cl, sizeof(cl));
+        return rc;
+    }
     out->handle     = req.handle;
     out->flags      = flags;
     out->size       = size;
@@ -224,7 +236,7 @@ int pipa_hm_cmd_blit_copy(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *dst, uint64_
                           const pipa_hm_bo_t *src, uint64_t src_off, uint32_t bytes) {
     if (!cb || !dst || !src || bytes == 0u || (bytes & 3u) != 0u ||
         (dst_off & 3ULL) != 0ULL || (src_off & 3ULL) != 0ULL ||
-        dst_off + bytes > dst->size || src_off + bytes > src->size) {
+        dst_off > dst->size || bytes > dst->size - dst_off || src_off > src->size || bytes > src->size - src_off) {
         return -22;
     }
     hm_ensure_batch_init(cb);
@@ -240,7 +252,7 @@ int pipa_hm_cmd_blit_copy(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *dst, uint64_
 int pipa_hm_cmd_blit_fill_u32(pipa_hm_cmdbuf_t *cb, const pipa_hm_bo_t *dst, uint64_t dst_off,
                               uint32_t value, uint32_t dwords) {
     if (!cb || !dst || dwords == 0u || dwords > 256u || (dst_off & 3ULL) != 0ULL ||
-        dst_off + (uint64_t)dwords * 4ULL > dst->size) {
+        dst_off > dst->size || (uint64_t)dwords * 4ULL > dst->size - dst_off) {
         return -22;
     }
     hm_ensure_batch_init(cb);
@@ -433,7 +445,7 @@ static uint32_t f32_bits(float v) {
 
 static int hm_emit_pkt4_seq(a650_pm4_buf_t *b, uint32_t reg, const uint32_t *vals, uint32_t n) {
     if (!b || !vals || n == 0u) return -22;
-    if (b->count + 1u + n > b->cap) return -12;
+    if (n > b->cap || b->count + 1u > b->cap - n) { b->overflow = 1; return -12; }
     a650_pm4_push(b, a650_pm4_pkt4_hdr(reg, n));
     for (uint32_t i = 0; i < n; i++) a650_pm4_push(b, vals[i]);
     return b->overflow ? -12 : 0;
@@ -441,7 +453,7 @@ static int hm_emit_pkt4_seq(a650_pm4_buf_t *b, uint32_t reg, const uint32_t *val
 
 static int hm_emit_pkt7_seq(a650_pm4_buf_t *b, uint32_t opcode, const uint32_t *vals, uint32_t n) {
     if (!b || (n > 0u && !vals)) return -22;
-    if (b->count + 1u + n > b->cap) return -12;
+    if (n > b->cap || b->count + 1u > b->cap - n) { b->overflow = 1; return -12; }
     a650_pm4_push(b, a650_pm4_pkt7_hdr(opcode, n));
     for (uint32_t i = 0; i < n; i++) a650_pm4_push(b, vals[i]);
     return b->overflow ? -12 : 0;
@@ -570,9 +582,14 @@ int pipa_hm_cmd_set_blend_state(pipa_hm_cmdbuf_t *cb, uint32_t mrt_index, int en
     if (rc != 0) return rc;
     // Mesa a6xx.xml: RB_BLEND_CNTL (0x8865)
     //   BLEND_READS_DEST[7:0] | INDEPENDENT_BLEND(8) | SAMPLE_MASK[31:16]=0xFFFF
-    uint32_t rb_blend = (enable_premul_alpha ? (1u << mrt_index) : 0u)
+    if (enable_premul_alpha) cb->blend_reads_dest_mask |= (uint8_t)(1u << mrt_index);
+    else cb->blend_reads_dest_mask &= (uint8_t)~(1u << mrt_index);
+    uint32_t rb_blend = (uint32_t)cb->blend_reads_dest_mask
                       | (1u << 8)
                       | (0xFFFFu << 16);
+    if (mrt_index == 0u) {
+        cb->blend_enable = enable_premul_alpha ? 1 : 0;
+    }
     a650_pm4_emit_reg(&cb->pm4, A6XX_RB_BLEND_CNTL, rb_blend);
     return cb->pm4.overflow ? -12 : 0;
 }
@@ -675,7 +692,7 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
     uint32_t gmem_pitch = grid.tile_w * desc->cpp;
     uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
 
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7) | (cb->blend_enable ? 0x3u : 0x0u));
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), gmem_pitch >> 6);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), (grid.tile_h * gmem_pitch) >> 6);
@@ -758,8 +775,12 @@ int pipa_hm_cmd_render_pass_gmem_ex(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_d
         }
     }
 
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
+    if (desc->ts_iova != 0ULL) {
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, desc->ts_iova, desc->ts_seq);
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, desc->ts_iova, desc->ts_seq + 1u);
+    } else {
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
+    }
     a650_pm4_emit_marker(&cb->pm4, A650_RM6_BIN_RENDER_END);
 
     if (grid_out) *grid_out = grid;
@@ -773,7 +794,11 @@ int pipa_hm_cmd_flush_a6xx_caches(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_INVALIDATE);
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_DEPTH);
     a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_PC_CCU_INV_COLOR);
-    a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
+    if (ts_iova != 0ULL) {
+        a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_CACHE_FLUSH_TS, ts_iova, ts_seq);
+    } else {
+        a650_pm4_emit_event_1w(&cb->pm4, A650_EVT_CACHE_FLUSH);
+    }
     return cb->pm4.overflow ? -12 : 0;
 }
 
@@ -945,7 +970,7 @@ int pipa_hm_cmd_render_pass_sysmem(pipa_hm_cmdbuf_t *cb, const a650_gmem_pass_de
     uint32_t sys_array_pitch = lay.aligned_height * lay.pitch;
 
     a650_pm4_emit_reg(&cb->pm4, A6XX_RB_RENDER_CNTL, desc->ubwc ? (1u << 16) : 0u);
-    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7));
+    a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_CONTROL(0u), (0xFu << 7) | (cb->blend_enable ? 0x3u : 0x0u));
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_BUF_INFO(0u), mrt_buf_info);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_PITCH(0u), lay.pitch >> 6);
     a650_pm4_emit_reg(&cb->pm4, A650_REG_RB_MRT_ARRAY_PITCH(0u), sys_array_pitch >> 6);
@@ -1093,7 +1118,8 @@ int pipa_hm_cmd_call_ib2(pipa_hm_cmdbuf_t *cb, uint64_t ib2_iova, uint32_t ib2_d
 }
 
 int pipa_hm_cmd_flush_color_only(pipa_hm_cmdbuf_t *cb, uint64_t ts_iova, uint32_t ts_seq) {
-    if (!cb) return -22;
+    // On A650, 1-word CACHE_FLUSH (0x06) does not flush CCU color caches to DRAM; require a valid ts_iova.
+    if (!cb || ts_iova == 0ULL) return -22;
     // WFI-free fine-grained color CCU flush (avoids full pipeline stall between independent passes).
     if (cb->pm4.count + 5u > cb->pm4.cap) return -12;
     a650_pm4_emit_event_ts(&cb->pm4, A650_EVT_PC_CCU_FLUSH_COLOR_TS, ts_iova, ts_seq);
