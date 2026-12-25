@@ -241,6 +241,27 @@ jobs:
           grep -q NATIVE_RODATA "$KIT/fileset_segmented.py"
           grep -q NATIVE_RODATA "$KIT/fileset_layout.py"
 
+      - name: Support chained weak-import fixups in XnuPrelink
+        run: |
+          set -euo pipefail
+          KIT=unixnu-deps/UniXNU/kits/XnuPrelink
+          PATCH_FILE="$GITHUB_WORKSPACE/device/patches/xnuprelink/01-chained-weak-imports.patch"
+          test -f "$PATCH_FILE"
+          git -C "$KIT" apply --check --verbose "$PATCH_FILE"
+          git -C "$KIT" apply --verbose "$PATCH_FILE"
+          grep -q 'def chained_imports' "$KIT/kc_image.py"
+          grep -q unresolved_weak_bind_sites "$KIT/fileset_layout.py"
+          grep -q 'if fix}' "$KIT/fileset_match.py"
+          grep -q 'Unresolved weak lookup' "$KIT/fileset_emit.py"
+          python3 - "$KIT" <<'PY'
+          import ast, sys
+          from pathlib import Path
+          kit = Path(sys.argv[1])
+          for name in ("kc_image.py", "fileset_layout.py", "fileset_match.py", "fileset_emit.py"):
+              ast.parse((kit / name).read_text(encoding="utf-8"), filename=name)
+          print("XnuPrelink chained weak-import patch applied and parses")
+          PY
+
       - name: Fetch UniXNU GopFramebuffer with legacy display sources
         run: |
           set -euo pipefail
