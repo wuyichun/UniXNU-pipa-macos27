@@ -400,6 +400,156 @@ jobs:
           ./unixnu build kernel runtime -D "$DEVICE_DIR" --out "$OUT_DIR" "${OS_ARGS[@]}" --init-data 2>&1 | tee "$RUNNER_TEMP/kernel-${TARGET_ID}.log"
           exit "${PIPESTATUS[0]}"
 
+      - name: Diagnose native kernel chained-fixup imports
+        id: diag_fixups
+        if: always()
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir || '' }}"
+          DIAG="$RUNNER_TEMP/diag-${TARGET_ID}"
+          mkdir -p "$DIAG"
+          NK="$WORK_DIR/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+          KC="$PWD/out/ipsw/26C5035r/kernelcache.decompressed"
+          { echo "WORK_DIR=$WORK_DIR"; ls -la "$NK" "$KC" 2>&1 || true; } > "$DIAG/diag-inputs.txt"
+          if [ -f "$NK" ]; then cp "$NK" "$DIAG/native-kernel.noctf"; fi
+          if [ -f "$KC" ]; then cp "$KC" "$DIAG/kernelcache.decompressed"; fi
+          python3 - "native=$NK" "cache=$KC" <<'PYEOF' 2>&1 | tee "$DIAG/diag-fixups.log" || true
+          #!/usr/bin/env python3
+          """Diagnose LC_DYLD_CHAINED_FIXUPS imports and bind sites in arm64e Mach-O kernels."""
+          import os
+          import struct
+          import sys
+          from collections import Counter
+
+          LC_SEGMENT_64 = 0x19
+          LC_DYLD_CHAINED_FIXUPS = 0x80000034
+          PTR_ARM64E_KERNEL, PTR_64_KERNEL_CACHE = 7, 8
+
+
+          def analyze(path, label):
+              print('==== %s: %s' % (label, path))
+              if not os.path.exists(path):
+                  print('missing file')
+                  return
+              data = open(path, 'rb').read()
+              print('size', len(data))
+              magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from('<8I', data, 0)
+              print('magic 0x%x cputype 0x%x filetype %d ncmds %d' % (magic, cputype, filetype, ncmds))
+              off = 32
+              found = None
+              segs = []
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from('<II', data, off)
+                  if cmd == LC_SEGMENT_64:
+                      name, vmaddr, vmsize, fileoff, filesize = struct.unpack_from('<16s4Q', data, off + 8)
+                      segs.append((name.rstrip(b'\0').decode(), vmaddr, vmsize, fileoff, filesize))
+                  if cmd == LC_DYLD_CHAINED_FIXUPS:
+                      found = off
+                  off += cmdsize
+              for s in segs:
+                  print('  seg %-16s vmaddr 0x%x vmsize 0x%x fileoff 0x%x filesize 0x%x' % s)
+              base = next((s[1] for s in segs if s[3] == 0 and s[4]), segs[0][1])
+              print('base 0x%x' % base)
+              if not found:
+                  print('no LC_DYLD_CHAINED_FIXUPS')
+                  return
+              dataoff, datasize = struct.unpack_from('<II', data, found + 8)
+              ver, starts_off, imports_off, symbols_off, imports_count, imports_fmt, symbols_fmt = struct.unpack_from(
+                  '<7I', data, dataoff)
+              print('fixups dataoff 0x%x datasize 0x%x ver %d starts_off %d imports_off %d symbols_off %d '
+                    'imports_count %d imports_fmt %d symbols_fmt %d' % (
+                        dataoff, datasize, ver, starts_off, imports_off, symbols_off,
+                        imports_count, imports_fmt, symbols_fmt))
+              syms = []
+              symtab = dataoff + symbols_off
+              for k in range(imports_count):
+                  if imports_fmt == 1:
+                      v, = struct.unpack_from('<I', data, dataoff + imports_off + 4 * k)
+                      lib_ord, weak, noff, addend = v & 0xff, (v >> 8) & 1, v >> 9, 0
+                  elif imports_fmt == 2:
+                      v, addend = struct.unpack_from('<Ii', data, dataoff + imports_off + 8 * k)
+                      lib_ord, weak, noff = v & 0xff, (v >> 8) & 1, v >> 9
+                  elif imports_fmt == 3:
+                      v, addend = struct.unpack_from('<Qq', data, dataoff + imports_off + 16 * k)
+                      lib_ord, weak, noff = v & 0xffff, (v >> 16) & 1, v >> 32
+                  else:
+                      print('unsupported imports_fmt', imports_fmt)
+                      break
+                  if symtab + noff >= len(data):
+                      syms.append(('<bad name offset %d>' % noff, lib_ord, weak, addend))
+                      continue
+                  end = data.find(b'\0', symtab + noff)
+                  name = data[symtab + noff:end if end >= 0 else len(data)].decode('utf-8', 'replace')
+                  syms.append((name, lib_ord, weak, addend))
+              for idx, (name, lib_ord, weak, addend) in enumerate(syms):
+                  print('  import[%d] %s lib_ordinal=%d weak=%d addend=%d' % (idx, name, lib_ord, weak, addend))
+              table = dataoff + starts_off
+              count, = struct.unpack_from('<I', data, table)
+              print('starts segment count', count)
+              bind_sites = []
+              nonbind = 0
+              multi = 0
+              for index in range(count):
+                  relative, = struct.unpack_from('<I', data, table + 4 + 4 * index)
+                  if not relative:
+                      continue
+                  at = table + relative
+                  _, page_size, fmt, segment_offset, _, pages = struct.unpack_from('<IHHQIH', data, at)
+                  for page, start in enumerate(struct.unpack_from('<%dH' % pages, data, at + 22)):
+                      if start == 0xffff:
+                          continue
+                      if start & 0x8000:
+                          multi += 1
+                          continue
+                      site = base + segment_offset + page * page_size + start
+                      guard = 0
+                      while guard < 100000:
+                          guard += 1
+                          foff = None
+                          for name, vmaddr, vmsize, fileoff, filesize in segs:
+                              if vmaddr <= site < vmaddr + vmsize:
+                                  foff = fileoff + (site - vmaddr)
+                                  break
+                          if foff is None or foff + 8 > len(data):
+                              print('  site unmapped 0x%x' % site)
+                              break
+                          value, = struct.unpack_from('<Q', data, foff)
+                          if fmt == PTR_64_KERNEL_CACHE:
+                              step = (value >> 51) & 0xfff
+                              nonbind += 1
+                          elif fmt == PTR_ARM64E_KERNEL:
+                              auth = value >> 63
+                              if (value >> 62) & 1:
+                                  ordinal = value & 0xffff
+                                  bind_sites.append((site, auth, ordinal, value))
+                              else:
+                                  nonbind += 1
+                              step = (value >> 51) & 0x7ff
+                          else:
+                              print('  unsupported pointer format', fmt, 'segment', index)
+                              break
+                          if not step:
+                              break
+                          site += step * 4
+              print('nonbind pointers %d bind sites %d multistart pages %d' % (nonbind, len(bind_sites), multi))
+              c = Counter()
+              for site, auth, ordinal, value in bind_sites:
+                  name = syms[ordinal][0] if ordinal < len(syms) else '?ordinal=%d' % ordinal
+                  c[name] += 1
+              for name, n in c.most_common():
+                  print('  bind %s x%d' % (name, n))
+              for site, auth, ordinal, value in bind_sites[:60]:
+                  print('  site 0x%x auth %d ordinal %d raw 0x%016x' % (site, auth, ordinal, value))
+
+
+          if __name__ == '__main__':
+              for arg in sys.argv[1:]:
+                  label, _, path = arg.partition('=')
+                  if not path:
+                      path, label = label, 'image'
+                  analyze(path, label)
+          PYEOF
+
       - name: Run Tier 1 static ARM64e PAC/LRCPC/PSTATE rewriter (arm64e builds)
         id: swpac_tier1
         if: matrix.arm64e == true && inputs.enable_swpac_tier1 == true && steps.kernel.outcome == 'success'
