@@ -304,7 +304,7 @@ SoftwareAES = "build-gop-legacy-display.py"
 
 [os_overrides."macos-27.3-26C5035r".payload]
 timeout = 1
-size_mib = 224
+size_mib = 184
 panic_screen = false
 title = "Xiaomi Pad 6 (pipa): macOS 27.3 (26C5035r)"
 # Timebase reconciliation:
