@@ -587,14 +587,14 @@ jobs:
               --allow-arm64 --verify --stats --json | tee "$RUNNER_TEMP/swpac-tier1-${TARGET_ID}.json"
             mv "$OUT_MACHO" "$KERNEL_MACHO"
             python3 - "$WORK_DIR/kernel/kernel.json" "$KERNEL_MACHO" <<'PY'
-            import hashlib, json, sys
-            from pathlib import Path
-            record_path, image_path = Path(sys.argv[1]), Path(sys.argv[2])
-            record = json.loads(record_path.read_text())
-            record['candidate_sha256'] = hashlib.sha256(image_path.read_bytes()).hexdigest()
-            record_path.write_text(json.dumps(record, indent=2) + '\n')
-            print('updated candidate_sha256 in', record_path)
-            PY
+          import hashlib, json, sys
+          from pathlib import Path
+          record_path, image_path = Path(sys.argv[1]), Path(sys.argv[2])
+          record = json.loads(record_path.read_text())
+          record['candidate_sha256'] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+          record_path.write_text(json.dumps(record, indent=2) + '\n')
+          print('updated candidate_sha256 in', record_path)
+          PY
             echo "Tier 1 rewritten $KERNEL_MACHO cleanly."
           else
             echo "kernel.macho not found at $KERNEL_MACHO; skipping Tier 1 rewrite."
