@@ -262,6 +262,30 @@ jobs:
           print("XnuPrelink chained weak-import patch applied and parses")
           PY
 
+      - name: Force native __TEXT split into __NATIVE_RODATA in XnuPrelink
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('unixnu-deps/UniXNU/kits/XnuPrelink/fileset_layout.py')
+          t = p.read_text(encoding='utf-8')
+          old = "        self.place_text()\n        const = self.roots['__DATA_CONST']"
+          new = ("        _text_sections = [s for s in getattr(native, 'sections', []) "
+                 "if s.get('segment') == '__TEXT' and s['size']]\n"
+                 "        if _text_sections:\n"
+                 "            self.place_text_split()\n"
+                 "        else:\n"
+                 "            self.place_text()\n"
+                 "        const = self.roots['__DATA_CONST']")
+          if new in t:
+              print('XnuPrelink already forces __TEXT split')
+          else:
+              if old not in t:
+                  raise SystemExit('fileset_layout.py place_text marker not found')
+              p.write_text(t.replace(old, new, 1), encoding='utf-8')
+              print('XnuPrelink forced __TEXT split placement')
+          PY
+
       - name: Fetch UniXNU GopFramebuffer with legacy display sources
         run: |
           set -euo pipefail
