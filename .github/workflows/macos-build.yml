@@ -634,8 +634,7 @@ jobs:
           from pathlib import Path
           rp, ip = Path(sys.argv[1]), Path(sys.argv[2])
           rec = json.loads(rp.read_text()); rec['candidate_sha256'] = hashlib.sha256(ip.read_bytes()).hexdigest()
-          rp.write_text(json.dumps(rec, indent=2) + '
-')
+          rp.write_text(json.dumps(rec, indent=2) + '\n')
           print('updated candidate_sha256 after seals:', rec['candidate_sha256'])
           PY
           echo "FIPS and source crypto seals applied."
