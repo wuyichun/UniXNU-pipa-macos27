@@ -600,6 +600,46 @@ jobs:
             echo "kernel.macho not found at $KERNEL_MACHO; skipping Tier 1 rewrite."
           fi
 
+      - name: Seal FIPS HMACs and source-built crypto POST (arm64e)
+        id: fips_and_source_seal
+        if: matrix.arm64e == true && steps.swpac_tier1.outcome == 'success' && steps.kernel.outcome == 'success'
+        run: |
+          set -euo pipefail
+          WORK_DIR="${{ steps.prepare.outputs.work_dir }}"
+          DEVICE_DIR="$PWD/device"
+          KERNEL_MACHO="$WORK_DIR/kernel/kernel.macho"
+          test -f "$KERNEL_MACHO"
+          python3 "$DEVICE_DIR/scripts/seal-fileset-fips-hmacs.py" "$KERNEL_MACHO"
+          export UNIXNU_XNU_ARCH=arm64e
+          export UNIXNU_IOS_VERSION=27.0
+          KARGS="$(python3 - "$DEVICE_DIR/board.toml" "$OS_PROFILE" <<'PY'
+          import sys, tomllib
+          board = tomllib.load(open(sys.argv[1], 'rb'))
+          prof = sys.argv[2]
+          for key, val in board.get('os_overrides', {}).items():
+              if key == prof or key.startswith(prof + '-') or key.startswith(prof):
+                  args = val.get('payload', {}).get('kernel_args')
+                  if args:
+                      print(' '.join(args)); sys.exit(0)
+          raise SystemExit('kernel_args not found for ' + prof)
+          PY
+          )"
+          if [ -n "${EXTRA_BOOT_ARGS:-}" ]; then KARGS="$KARGS $EXTRA_BOOT_ARGS"; fi
+          echo "kernel_args bytes: ${#KARGS}"
+          SEAL_SRC="$WORK_DIR/tree/scripts/seal-source-crypto-kernel.py"
+          if [ ! -f "$SEAL_SRC" ]; then SEAL_SRC="$PWD/unixnu-deps/UniXNU/scripts/seal-source-crypto-kernel.py"; fi
+          python3 "$SEAL_SRC" "$KERNEL_MACHO" --kernel-args "$KARGS"
+          python3 - "$WORK_DIR/kernel/kernel.json" "$KERNEL_MACHO" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          rp, ip = Path(sys.argv[1]), Path(sys.argv[2])
+          rec = json.loads(rp.read_text()); rec['candidate_sha256'] = hashlib.sha256(ip.read_bytes()).hexdigest()
+          rp.write_text(json.dumps(rec, indent=2) + '
+')
+          print('updated candidate_sha256 after seals:', rec['candidate_sha256'])
+          PY
+          echo "FIPS and source crypto seals applied."
+
       - name: Build payload (FAT ESP with kernel, ADT, and boot args)
         id: payload
         if: steps.kernel.outcome == 'success'
